@@ -56,7 +56,9 @@ async def test_contract_last_30_days_and_limit(client, monkeypatch, fake_db):
     start = now.date() - timedelta(days=29)
     payload = {"startup_id": "deyla", "timezone": "Europe/Moscow", "generated_at": now,
         "data": [{"date": start + timedelta(days=i), "dau": 0, "llm_requests": 0,
-                  "tool_requests": 0, "total_users": 4, "new_users": 0, "is_final": i < 29} for i in range(30)]}
+                  "tool_requests": 0, "total_users": 4, "new_users": 0, "is_final": i < 29,
+                  **{f"retained_d{offset}": 0 if 29 - i > offset else None for offset in service.RETENTION_DAYS}}
+                 for i in range(30)]}
     mock = AsyncMock(return_value=payload)
     monkeypatch.setattr(service, "daily", mock)
     url = f"/api/v1/metrics/daily?date_from={start}&date_to={now.date()}"
@@ -134,6 +136,9 @@ async def test_real_aggregation_moscow_midnight_and_deleted_users(metrics_db, mo
     assert second["llm_requests"] == 1 and second["tool_requests"] == 2
     assert empty["total_users"] == first["total_users"]
     assert empty["is_final"] is False and first["is_final"] is True
+    assert first["retained_d1"] == 1
+    assert second["retained_d1"] is None
+    assert first["retained_d3"] is None
     monkeypatch.setattr(service, "settings", dataclasses.replace(service.settings, metrics_excluded_user_ids=(str(uid),)))
     excluded = await service.daily(session, date(2090, 1, 1), date(2090, 1, 3))
     assert all(row["dau"] == row["llm_requests"] == row["tool_requests"] == row["new_users"] == 0 for row in excluded["data"])
@@ -142,12 +147,22 @@ async def test_real_aggregation_moscow_midnight_and_deleted_users(metrics_db, mo
 async def test_real_historical_range_and_endpoint(client, metrics_db):
     # Fresh DB endpoint uses a separate session, verifying real SQL and response serialization.
     end = datetime.now(service.MOSCOW).date()
-    start = end - timedelta(days=29)
+    start = end - timedelta(days=14)
     response = await client.get(f"/api/v1/metrics/daily?date_from={start}&date_to={end}", headers=HEADERS)
     assert response.status_code == 200, response.text
-    assert len(response.json()["data"]) == 30
+    rows = response.json()["data"]
+    assert [row["date"] for row in rows] == [(start + timedelta(days=i)).isoformat() for i in range(15)]
+    for index, row in enumerate(rows):
+        for offset in service.RETENTION_DAYS:
+            value = row[f"retained_d{offset}"]
+            if 14 - index > offset:
+                assert type(value) is int and 0 <= value <= row["new_users"]
+            else:
+                assert value is None
     history = await client.get("/api/v1/metrics/daily?date_from=2026-01-01&date_to=2026-03-31", headers=HEADERS)
     assert history.status_code == 200 and len(history.json()["data"]) == 90
+    assert all(row[f"retained_d{offset}"] == 0 for row in history.json()["data"]
+               if row["new_users"] == 0 for offset in service.RETENTION_DAYS)
 
 
 async def test_real_action_tracking_and_llm_origin(client, metrics_db, user):
