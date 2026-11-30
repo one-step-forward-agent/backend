@@ -12,11 +12,15 @@ from urllib.parse import quote
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.core.database import DatabaseUnavailable
 
 logger = logging.getLogger(__name__)
 
 SERVER_ERROR = "Ошибка сервера. Попробуйте ещё раз позже."
+DATABASE_ERROR = "База данных временно недоступна. Попробуйте ещё раз позже."
 CONNECT_ERROR = "Не удалось подключить сервис. Попробуйте ещё раз."
 CONNECT_CANCELLED = "Подключение отменено."
 TOO_MANY = "Слишком много запросов — подождите минуту."
@@ -29,6 +33,7 @@ KNOWN_WORDS = {
 # The same on the English site (see app.core.lang): the site sends its language with every request
 ENGLISH = {
     SERVER_ERROR: "Server error. Please try again later.",
+    DATABASE_ERROR: "The database is temporarily unavailable. Please try again later.",
     CONNECT_ERROR: "Couldn't connect the service. Please try again.",
     CONNECT_CANCELLED: "Connection cancelled.",
     TOO_MANY: "Too many requests — please wait a minute.",
@@ -122,6 +127,14 @@ async def validation_error(request: Request, error: RequestValidationError):
     return JSONResponse({"detail": said(request, detail)}, status_code=422)
 
 
+async def database_unavailable(request: Request, error: Exception):
+    reason = str(error) if isinstance(error, DatabaseUnavailable) else "pool_timeout"
+    logger.warning("PostgreSQL connection unavailable (%s) during %s", reason, request.method)
+    if CALLBACK_PATH.match(request.url.path):
+        return _connect_failed(request)
+    return JSONResponse({"detail": said(request, DATABASE_ERROR)}, status_code=503)
+
+
 async def unexpected_error(request: Request, error: Exception):
     logger.exception("Unhandled error on %s %s", request.method, request.url.path)
     if CALLBACK_PATH.match(request.url.path):
@@ -132,4 +145,6 @@ async def unexpected_error(request: Request, error: Exception):
 def install(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, http_error)
     app.add_exception_handler(RequestValidationError, validation_error)
+    app.add_exception_handler(DatabaseUnavailable, database_unavailable)
+    app.add_exception_handler(PoolTimeout, database_unavailable)
     app.add_exception_handler(Exception, unexpected_error)

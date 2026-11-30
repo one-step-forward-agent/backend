@@ -7,7 +7,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import settings
-from app.core.database import Base
+from app.core.database import CONNECT_TIMEOUT_SECONDS, Base
 from app.models import Calendar, Event, EventFile, EventLink, EventMetadata, Integration, Notification, RefreshToken, ReminderSettings, User  # noqa: F401
 
 config = context.config
@@ -28,10 +28,19 @@ async def run_async_migrations() -> None:
         config.get_section(config.config_ini_section),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args={"timeout": CONNECT_TIMEOUT_SECONDS},
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+    try:
+        try:
+            connection = await connectable.connect()
+        except OSError as error:
+            raise SystemExit(f"Alembic could not connect to PostgreSQL ({type(error).__name__})") from None
+        try:
+            await connection.run_sync(do_run_migrations)
+        finally:
+            await connection.close()
+    finally:
+        await connectable.dispose()
 
 
 def do_run_migrations(connection: Connection) -> None:
