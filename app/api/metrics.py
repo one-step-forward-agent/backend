@@ -3,6 +3,7 @@ import asyncio
 import hmac
 import logging
 import re
+import traceback
 from datetime import date, datetime
 
 from fastapi import APIRouter, Request
@@ -78,6 +79,13 @@ async def daily_metrics(request: Request):
                 result = DailyMetrics.model_validate(await product_metrics.daily(session, start, end))
         return JSONResponse(result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
     except Exception as exc:
-        # Keep the response generic while leaving a safe diagnostic in service logs.
-        logger.error("Daily metrics export failed (%s)", type(exc).__name__)
+        # Keep the response generic and log only the exception type and source
+        # location. Exception text can include SQL and bound user identifiers.
+        frames = traceback.extract_tb(exc.__traceback__)
+        if frames:
+            frame = frames[-1]
+            logger.error("Daily metrics export failed (%s at %s:%s)",
+                         type(exc).__name__, frame.name, frame.lineno)
+        else:
+            logger.error("Daily metrics export failed (%s)", type(exc).__name__)
         return error(503, "Metrics temporarily unavailable")
