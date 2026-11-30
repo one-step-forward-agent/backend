@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin, blog, completion, desktop, friends, integrations, internal, metrics, reassignments, reminders, teams
+from app.api import admin, blog, completion, desktop, friends, integrations, internal, metrics, reassignments, reminders, shared_storage, teams
 from app.api.auth import google_router, yandex_router, apple_router, notion_router, jira_router, obsidian_router,  session_router
 from app.api.routes import router
 from app.api import proactivity as proactivity_api
@@ -133,6 +133,7 @@ app.include_router(integrations.router)
 app.include_router(reminders.router)
 app.include_router(friends.router)
 app.include_router(teams.router)
+app.include_router(shared_storage.router)
 app.include_router(completion.router)
 app.include_router(reassignments.router)
 app.include_router(internal.router)

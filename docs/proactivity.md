@@ -79,6 +79,23 @@ The worker stores messages in the shared assistant history; it does not directly
 send Telegram messages or make model/provider calls. Confirmed task reminders
 continue through the existing notification system.
 
+## Inactive Telegram follow-up
+
+The proactivity worker also checks the latest user-authored assistant message
+and successful product action. When a linked Telegram account has had no such
+activity for 24 hours, it queues one personalized marketing notification per
+local calendar day through the regular notification outbox. The bot delivers it
+with the existing Telegram worker. Quiet hours and unreachable-chat handling
+continue to apply.
+
+The message may include planning help when more than three events are scheduled
+for the user's local day, unfinished personal, team-assigned and friend tasks,
+team completion counts for tasks created in the last seven days when the user
+created a team, and friend suggestions when accepted friends exist. Friend
+suggestions use the smallest and largest counts of open shared friend tasks.
+The common photo and plan storage prompt is a suggestion only. This worker does
+not create a storage space or move photos.
+
 Downgrading revision 0061 removes the question catalog, delivery history and read
 timestamps. Campaign attribution remains in the encrypted profile. Do not
 downgrade a production database as a validation step.

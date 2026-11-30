@@ -51,6 +51,7 @@ ENCRYPTED_COLUMNS = (
     ("event_metadata", "tags", "text"),
     ("event_files", "original_filename", "text"),
     ("team_task_files", "original_filename", "text"),
+    ("shared_storage_entries", "name", "text"),
     ("completion_reports", "details", "json"),
     ("completion_files", "original_filename", "text"),
     ("integrations", "account_email", "text"),

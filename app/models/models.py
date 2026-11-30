@@ -819,3 +819,32 @@ class BlogView(Base):
     # How far the reader scrolled through the article, 0–100
     scroll: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class SharedStorageEntry(Base):
+    __tablename__ = "shared_storage_entries"
+    __table_args__ = (
+        CheckConstraint("(team_id IS NULL) <> (friendship_id IS NULL)", name="ck_shared_storage_scope"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    team_id: Mapped[int | None] = mapped_column(ForeignKey("teams.id", ondelete="CASCADE"), index=True)
+    friendship_id: Mapped[int | None] = mapped_column(ForeignKey("friendships.id", ondelete="CASCADE"), index=True)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("shared_storage_entries.id", ondelete="CASCADE"), index=True)
+    cover_id: Mapped[int | None] = mapped_column(ForeignKey("shared_storage_entries.id", ondelete="SET NULL"))
+    uploader_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    name: Mapped[str] = mapped_column(EncryptedText("shared_storage_entries.name"))
+    kind: Mapped[str] = mapped_column(String(12))
+    theme: Mapped[str] = mapped_column(String(16), server_default="folder")
+    image_type: Mapped[str | None] = mapped_column(String(32))
+    size: Mapped[int | None] = mapped_column(Integer)
+    content: Mapped[bytes | None] = mapped_column(deferred=True)
+    shared_favorite: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SharedStorageFavorite(Base):
+    __tablename__ = "shared_storage_favorites"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    entry_id: Mapped[int] = mapped_column(ForeignKey("shared_storage_entries.id", ondelete="CASCADE"), primary_key=True, index=True)

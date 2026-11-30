@@ -10,6 +10,7 @@ from app.core.database import session_factory
 from app.models.models import ConversationMessage, Event, LlmUsage, MetricCollection, MetricRegistration, ProductActivity, Tag
 
 MOSCOW = ZoneInfo("Europe/Moscow")
+RETENTION_DAYS = (1, 3, 7, 14)
 logger = logging.getLogger(__name__)
 
 # Successful explicit requests only. Reading lists, opening pages, logging in and
@@ -65,11 +66,11 @@ def eligible():
 async def daily(session, start: date, end: date, now: datetime | None = None):
     lower, upper = period(start, end)
     now = (now or datetime.now(MOSCOW)).astimezone(MOSCOW)
+    today = now.date()
     rows = {start + timedelta(days=i): {
         "date": start + timedelta(days=i), "dau": 0, "llm_requests": 0,
         "tool_requests": 0, "total_users": 0, "new_users": 0,
-        "retained_d1": None, "retained_d3": None, "retained_d7": None, "retained_d14": None,
-        "is_final": start + timedelta(days=i) < now.date(),
+        "is_final": start + timedelta(days=i) < today,
     } for i in range((end - start).days + 1)}
     allowed = eligible()
     current = int(await session.scalar(select(func.count()).select_from(MetricRegistration).where(
@@ -81,11 +82,15 @@ async def daily(session, start: date, end: date, now: datetime | None = None):
         row["new_users"] = int(additions.get(stamp, 0))
         current += row["new_users"]
         row["total_users"] = current
+        for offset in RETENTION_DAYS:
+            row[f"retained_d{offset}"] = 0 if (today - stamp).days > offset else None
 
     # Retention joins registration cohorts to distinct active users on exact
     # calendar dates. Fetch through end + 14 so historical and 15-day exports
     # can calculate every mature cohort with one activity aggregation.
-    retention_end = min(end + timedelta(days=14), date.max - timedelta(days=1))
+    last_closed_day = today - timedelta(days=1)
+    extra_days = min(max(0, (last_closed_day - end).days), max(RETENTION_DAYS))
+    retention_end = end + timedelta(days=extra_days)
     retention_upper = datetime.combine(retention_end + timedelta(days=1), time.min, MOSCOW).astimezone(timezone.utc)
     registrations = select(MetricRegistration.user_id, day(MetricRegistration.created_at).label("cohort_date")).where(
         MetricRegistration.user_id.in_(allowed), MetricRegistration.created_at >= lower,
@@ -94,46 +99,47 @@ async def daily(session, start: date, end: date, now: datetime | None = None):
     # Historical fallback uses durable action timestamps, never login/page views
     # or mutable updated_at timestamps. DAU is DISTINCT across all sources.
     collection_start = select(MetricCollection.started_at).where(MetricCollection.id == 1).scalar_subquery()
-    sources = [(ProductActivity.user_id, ProductActivity.created_at, None),
-               (Event.user_id, Event.created_at, Event.imported.is_(False) & (Event.created_at < collection_start)),
-               (Tag.user_id, Tag.created_at, Tag.created_at < collection_start),
-               (ConversationMessage.user_id, ConversationMessage.created_at,
-                (ConversationMessage.role == "user") & (ConversationMessage.created_at < collection_start))]
-    actions = []
-    for actor, stamp, condition in sources:
-        statement = select(actor.label("user_id"), day(stamp).label("date")).where(
-            actor.in_(allowed), stamp >= lower, stamp < upper)
-        if condition is not None:
-            statement = statement.where(condition)
-        actions.append(statement)
-    llm_conditions = [LlmUsage.metrics_user_id.in_(allowed), LlmUsage.created_at >= lower, LlmUsage.created_at < upper,
-                      or_(LlmUsage.user_initiated.is_(True),
-                          LlmUsage.user_initiated.is_(None) & ~LlmUsage.purpose.in_(["recommendations", "plan_recommendations"]))]
-    actions.append(select(LlmUsage.metrics_user_id.label("user_id"), day(LlmUsage.created_at).label("date")).where(*llm_conditions))
+    llm_origin = or_(
+        LlmUsage.user_initiated.is_(True),
+        LlmUsage.user_initiated.is_(None) & ~LlmUsage.purpose.in_(["recommendations", "plan_recommendations"]),
+    )
+    sources = [
+        (ProductActivity.user_id, ProductActivity.created_at, ()),
+        (Event.user_id, Event.created_at, (Event.imported.is_(False), Event.created_at < collection_start)),
+        (Tag.user_id, Tag.created_at, (Tag.created_at < collection_start,)),
+        (ConversationMessage.user_id, ConversationMessage.created_at,
+         (ConversationMessage.role == "user", ConversationMessage.created_at < collection_start)),
+        (LlmUsage.metrics_user_id, LlmUsage.created_at, (llm_origin,)),
+    ]
     combined = union_all(*[
         select(actor.label("user_id"), day(stamp).label("date")).where(
-            actor.in_(allowed), stamp >= lower, stamp < retention_upper,
-            *([condition] if condition is not None else []))
-        for actor, stamp, condition in sources
-    ] + [select(LlmUsage.metrics_user_id.label("user_id"), day(LlmUsage.created_at).label("date")).where(
-        LlmUsage.metrics_user_id.in_(allowed), LlmUsage.created_at >= lower, LlmUsage.created_at < retention_upper,
-        *llm_conditions[:1], *llm_conditions[3:])]).subquery()
+            actor.in_(allowed), stamp >= lower, stamp < retention_upper, *conditions)
+        for actor, stamp, conditions in sources
+    ]).subquery()
     for stamp, count in await session.execute(select(combined.c.date, func.count(distinct(combined.c.user_id))).group_by(combined.c.date)):
         if stamp in rows:
             rows[stamp]["dau"] = int(count)
-    active = select(distinct(registrations.c.cohort_date), combined.c.user_id, combined.c.date).join(
-        registrations, registrations.c.user_id == combined.c.user_id).subquery()
+    active = (
+        select(registrations.c.cohort_date, combined.c.user_id, combined.c.date)
+        .select_from(combined)
+        .join(registrations, registrations.c.user_id == combined.c.user_id)
+        .distinct()
+        .subquery()
+    )
     retention_counts = select(
         active.c.cohort_date,
         *[func.count(distinct(active.c.user_id)).filter(
             active.c.date == active.c.cohort_date + offset).label(f"retained_d{offset}")
-          for offset in (1, 3, 7, 14)],
+          for offset in RETENTION_DAYS],
     ).where(active.c.cohort_date.between(start, end)).group_by(active.c.cohort_date)
     for result in (await session.execute(retention_counts)).mappings():
         cohort = result["cohort_date"]
-        for offset in (1, 3, 7, 14):
-            if cohort + timedelta(days=offset) < now.date():
-                rows[cohort][f"retained_d{offset}"] = int(result[f"retained_d{offset}"])
+        for offset in RETENTION_DAYS:
+            key = f"retained_d{offset}"
+            if rows[cohort][key] is not None:
+                rows[cohort][key] = result[key]
+    llm_conditions = (LlmUsage.metrics_user_id.in_(allowed), LlmUsage.created_at >= lower,
+                      LlmUsage.created_at < upper, llm_origin)
     for stamp, count in await session.execute(select(day(LlmUsage.created_at).label("date"), func.count()).where(*llm_conditions).group_by("date")):
         rows[stamp]["llm_requests"] = int(count)
     for stamp, count in await session.execute(select(day(ProductActivity.created_at).label("date"), func.count()).where(

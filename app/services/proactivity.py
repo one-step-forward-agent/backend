@@ -4,18 +4,23 @@ No model calls and no calendar writes: an offer becomes a normal confirmable dra
 only after the owner opens it. A user row lock and delivery keys prevent duplicates.
 """
 import asyncio
+import html
 import logging
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import lang
 from app.core.database import session_factory
-from app.models.models import AssistantDraft, ConversationMessage, Event, ProactivityDelivery, ProactivityQuestion, User
+from app.models.models import (
+    AssistantDraft, ConversationMessage, Event, FriendStatus, FriendTask, FriendTaskStatus,
+    Friendship, Notification, NotificationStatus, ProductActivity,
+    ProactivityDelivery, ProactivityQuestion, Team, TeamMember, TeamTask, User,
+)
 from app.services import attribution, insights, personalization, tasks
 
 logger = logging.getLogger(__name__)
@@ -211,6 +216,7 @@ async def sync(session: AsyncSession, user: User) -> None:
     if await session.scalar(select(AssistantDraft.id).where(AssistantDraft.user_id == user.id, AssistantDraft.created_at > now - chat.DRAFT_LIFETIME).limit(1)):
         await session.commit()
         return
+    await queue_inactive_marketing(session, user, now)
     deliveries = list(await session.scalars(select(ProactivityDelivery).where(ProactivityDelivery.user_id == user.id)))
     seen = {d.key for d in deliveries}
     today = now.astimezone(tasks.local_tz(user)).date()
@@ -239,6 +245,96 @@ async def sync(session: AsyncSession, user: User) -> None:
                 "dialogue_question_id": question.id,
             }, now)
     await session.commit()
+
+
+async def queue_inactive_marketing(session: AsyncSession, user: User, now: datetime) -> None:
+    """Queue one personalized Telegram nudge per inactive local day."""
+    if not user.telegram_chat_id:
+        return
+    from app.models.models import TeamTaskStatus
+
+    latest_chat = await session.scalar(select(func.max(ConversationMessage.created_at)).where(
+        ConversationMessage.user_id == user.id, ConversationMessage.role == "user"))
+    latest_action = await session.scalar(select(func.max(ProductActivity.created_at)).where(ProductActivity.user_id == user.id))
+    last_activity = max((stamp for stamp in (user.created_at, latest_chat, latest_action) if stamp is not None), default=now)
+    if now - last_activity < timedelta(days=1):
+        return
+
+    tz = tasks.local_tz(user)
+    local_now = now.astimezone(tz)
+    planned_day = last_activity.astimezone(tz).date()
+    day_start = datetime.combine(planned_day, datetime.min.time(), tz).astimezone(timezone.utc)
+    day_end = datetime.combine(planned_day + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
+    dedupe_key = f"inactive-marketing:{user.id}:{local_now.date().isoformat()}"
+    if await session.scalar(select(Notification.id).where(Notification.dedupe_key == dedupe_key)):
+        return
+
+    en = user.language == "en"
+    offers: list[str] = []
+    plans_today = int(await session.scalar(select(func.count()).select_from(Event).where(
+        Event.user_id == user.id, Event.start_at >= day_start, Event.start_at < day_end,
+        Event.status != "cancelled")) or 0)
+    if plans_today > 3:
+        offers.append((f"You scheduled {plans_today} events on {planned_day:%b %-d}. Want help organizing them?" if en else
+                       f"На {planned_day:%-d.%m} у тебя запланировано {plans_today} дел. Хочешь, помогу всё упорядочить?"))
+
+    own_open = int(await session.scalar(select(func.count()).select_from(Event).where(
+        Event.user_id == user.id, Event.completed_at.is_(None), Event.status != "cancelled")) or 0)
+    team_open = int(await session.scalar(select(func.count()).select_from(TeamTask).join(
+        TeamMember, TeamMember.id == TeamTask.assignee_id).where(
+        TeamMember.user_id == user.id, TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]))) or 0)
+    friend_open = int(await session.scalar(select(func.count()).select_from(FriendTask).where(
+        or_(FriendTask.sender_id == user.id, FriendTask.performer_id == user.id),
+        FriendTask.status.in_([FriendTaskStatus.PENDING, FriendTaskStatus.ACCEPTED]),
+        FriendTask.is_reminder.is_(False))) or 0)
+    pending_total = own_open + team_open + friend_open
+    if pending_total:
+        offers.append((f"You have {pending_total} unfinished tasks, including {team_open} team and {friend_open} shared with friends. Want help closing them?" if en else
+                       f"У тебя {pending_total} незавершённых задач, в том числе командных — {team_open}, связанных с друзьями — {friend_open}. Помочь их закрыть?"))
+
+    teams = list(await session.scalars(select(Team).where(Team.created_by == user.id).order_by(Team.id)))
+    if teams:
+        week_start = now - timedelta(days=7)
+        team_total = int(await session.scalar(select(func.count()).select_from(TeamTask).where(
+            TeamTask.team_id.in_([team.id for team in teams]), TeamTask.created_at >= week_start)) or 0)
+        team_done = int(await session.scalar(select(func.count()).select_from(TeamTask).where(
+            TeamTask.team_id.in_([team.id for team in teams]), TeamTask.created_at >= week_start,
+            TeamTask.completed_at.is_not(None))) or 0)
+        completion = round(team_done * 100 / team_total) if team_total else 0
+        team_name = html.escape(teams[0].name)
+        offers.append((f"Your team “{team_name}” completed {team_done} of {team_total} tasks this week ({completion}%). Want to improve the completion rate?" if en else
+                       f"Команда «{team_name}» закрыла за неделю {team_done} из {team_total} задач ({completion}%). Хочешь повысить долю выполненных задач?"))
+
+    friends = list((await session.execute(select(Friendship, User).join(User, User.id == Friendship.friend_id).where(
+        Friendship.user_id == user.id, Friendship.status == FriendStatus.ACCEPTED, User.is_active.is_(True)))).all())
+    if friends:
+        friend_counts = []
+        for friendship, friend in friends:
+            count = int(await session.scalar(select(func.count()).select_from(FriendTask).where(
+                or_(
+                    (FriendTask.sender_id == user.id) & (FriendTask.performer_id == friend.id),
+                    (FriendTask.sender_id == friend.id) & (FriendTask.performer_id == user.id),
+                ), FriendTask.status.in_([FriendTaskStatus.PENDING, FriendTaskStatus.ACCEPTED]),
+                FriendTask.is_reminder.is_(False))) or 0)
+            name = html.escape(friendship.nickname or friend.name or ("your friend" if en else "друг"))
+            friend_counts.append((count, friend.id, name))
+        least = min(friend_counts, key=lambda item: (item[0], item[1]))
+        most = max(friend_counts, key=lambda item: (item[0], -item[1]))
+        offers.append((f"Want me to help plan something fun with {least[2]}?" if en else
+                       f"Хочешь, помогу придумать, как провести время с {least[2]}?"))
+        offers.append((f"Want us to save shared photos and plans with {most[2]} in a shared space?" if en else
+                       f"Хочешь, будем сохранять общие фото и планы с {most[2]} в общее хранилище?"))
+
+    if not offers:
+        offers.append("Want help planning your day or finishing a task?" if en else "Хочешь, помогу спланировать день или завершить задачу?")
+    prefix = "💡 A little help from Deyla" if en else "💡 Дейла может помочь"
+    text = prefix + "\n\n" + "\n\n".join(offers)
+    session.add(Notification(
+        user_id=user.id, kind="marketing", dedupe_key=dedupe_key, text=text,
+        scheduled_for=now, expires_at=now + timedelta(days=2),
+        status=NotificationStatus.PENDING, payload={"source": "inactive_proactivity"},
+    ))
+    await session.flush()
 
 
 async def make_proposal(session: AsyncSession, user: User, message_id: int) -> dict:

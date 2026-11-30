@@ -34,7 +34,7 @@ from app.analytics_schemas import AnalyticsResponse
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
-HIDDEN_TABLES = {"admin_notes"}
+HIDDEN_TABLES = {"admin_notes", "shared_storage_entries", "shared_storage_favorites"}
 HIDDEN_COLUMNS = {
     "users": {"password_hash", "telegram_link_code", "email_hash"},
     "integrations": {"credentials_encrypted"},
