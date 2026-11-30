@@ -123,13 +123,17 @@ async def daily(session, start: date, end: date, now: datetime | None = None):
             rows[stamp]["dau"] = int(count)
     active = select(distinct(registrations.c.cohort_date), combined.c.user_id, combined.c.date).join(
         registrations, registrations.c.user_id == combined.c.user_id).subquery()
-    for offset in (1, 3, 7, 14):
-        for cohort, count in await session.execute(select(active.c.cohort_date, func.count(distinct(active.c.user_id))).where(
-            active.c.date == active.c.cohort_date + offset,
-            active.c.cohort_date.between(start, end)).group_by(active.c.cohort_date)):
-            target = cohort + timedelta(days=offset)
-            if target < now.date():
-                rows[cohort][f"retained_d{offset}"] = int(count)
+    retention_counts = select(
+        active.c.cohort_date,
+        *[func.count(distinct(active.c.user_id)).filter(
+            active.c.date == active.c.cohort_date + offset).label(f"retained_d{offset}")
+          for offset in (1, 3, 7, 14)],
+    ).where(active.c.cohort_date.between(start, end)).group_by(active.c.cohort_date)
+    for result in (await session.execute(retention_counts)).mappings():
+        cohort = result["cohort_date"]
+        for offset in (1, 3, 7, 14):
+            if cohort + timedelta(days=offset) < now.date():
+                rows[cohort][f"retained_d{offset}"] = int(result[f"retained_d{offset}"])
     for stamp, count in await session.execute(select(day(LlmUsage.created_at).label("date"), func.count()).where(*llm_conditions).group_by("date")):
         rows[stamp]["llm_requests"] = int(count)
     for stamp, count in await session.execute(select(day(ProductActivity.created_at).label("date"), func.count()).where(

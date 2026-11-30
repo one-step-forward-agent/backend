@@ -1,6 +1,7 @@
 """Read-only competition metrics, authenticated independently of user sessions."""
 import asyncio
 import hmac
+import logging
 import re
 from datetime import date, datetime
 
@@ -15,6 +16,7 @@ from app.core.database import session_factory
 from app.services import product_metrics
 
 router = APIRouter(prefix="/api/v1/metrics", tags=["metrics"])
+logger = logging.getLogger(__name__)
 
 
 class DailyMetric(BaseModel):
@@ -75,5 +77,7 @@ async def daily_metrics(request: Request):
                 await session.execute(text("SET LOCAL statement_timeout = '8000ms'"))
                 result = DailyMetrics.model_validate(await product_metrics.daily(session, start, end))
         return JSONResponse(result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
-    except Exception:
+    except Exception as exc:
+        # Keep the response generic while leaving a safe diagnostic in service logs.
+        logger.error("Daily metrics export failed (%s)", type(exc).__name__)
         return error(503, "Metrics temporarily unavailable")
