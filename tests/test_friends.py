@@ -229,6 +229,28 @@ async def test_the_check_is_switched_by_default_and_per_task(client):
     assert [card for card in await cards(client, oleg) if card.get("task_id") == reply["task_id"]][0]["actions"] == []
 
 
+async def test_execution_check_is_independent_for_each_friend(client):
+    sender = await person(client, "Маша")
+    oleg = await person(client, "Олег")
+    anna = await person(client, "Анна")
+    await befriend(client, sender, oleg)
+    await befriend(client, sender, anna)
+    headers = sender["headers"]
+    setting = f"/api/friends/{oleg['id']}"
+
+    saved = await client.patch(setting, json={"check_default": False}, headers=headers)
+    assert saved.status_code == 200 and saved.json()["check_default"] is False
+    listed = (await client.get("/api/friends", headers=headers)).json()["friends"]
+    assert {friend["id"]: friend["check_default"] for friend in listed} == {oleg["id"]: False, anna["id"]: None}
+    assert (await say(client, sender, "Добавь Олегу отчёт завтра в 10:00"))["check"] is False
+    assert (await say(client, sender, "Добавь Анне отчёт завтра в 11:00"))["check"] is True
+    assert (await say(client, sender, "Добавь Олегу план завтра в 12:00 с контролем"))["check"] is True
+
+    reset = await client.patch(setting, json={"check_default": None}, headers=headers)
+    assert reset.status_code == 200 and reset.json()["check_default"] is None
+    assert (await say(client, sender, "Добавь Олегу смету завтра в 13:00"))["check"] is True
+
+
 async def test_the_inbox_brings_new_cards_and_removing_a_friend_cancels_requests(client):
     masha, oleg = await person(client, "Маша"), await person(client, "Олег")
     await befriend(client, masha, oleg)

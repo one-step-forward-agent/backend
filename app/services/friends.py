@@ -164,6 +164,7 @@ def friend_view(row: Friendship, friend: User, now: datetime) -> dict:
         "email": friend.email,
         "status": row.status,
         "auto_accept": row.auto_accept,
+        "check_default": row.check_default,
         "blocked_until": blocked.isoformat() if blocked else None,
         "telegram": friend.telegram_chat_id is not None,
         "since": row.created_at.isoformat() if row.created_at else None,
@@ -255,6 +256,8 @@ async def update_friend(session: AsyncSession, user: User, friend_id: int, value
         mine.nickname = " ".join(str(values["nickname"] or "").split())[:100] or None
     if values.get("auto_accept") is not None:
         mine.auto_accept = bool(values["auto_accept"])
+    if "check_default" in values:
+        mine.check_default = values["check_default"]
     if values.get("unblock"):
         mine.blocked_until = None
     await session.commit()
@@ -803,6 +806,7 @@ async def delegate(
                 f"{name} asked not to send tasks for now — try again in {minutes} min.",
             ),
         }
+    check_default = sender.friend_check_default if mine.check_default is None else mine.check_default
     task = FriendTask(
         sender_id=sender.id,
         performer_id=performer.id,
@@ -812,7 +816,7 @@ async def delegate(
         all_day=all_day,
         shared=shared,
         status=FriendTaskStatus.PENDING,
-        check_enabled=sender.friend_check_default if check is None else check,
+        check_enabled=check_default if check is None else check,
     )
     session.add(task)
     await session.flush()

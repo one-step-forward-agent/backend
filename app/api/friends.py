@@ -26,6 +26,7 @@ class FriendInvite(BaseModel):
 class FriendUpdate(BaseModel):
     nickname: str | None = Field(default=None, max_length=100)
     auto_accept: bool | None = None
+    check_default: bool | None = None
     unblock: bool = False
 
 
