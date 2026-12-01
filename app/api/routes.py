@@ -26,6 +26,7 @@ from app.schemas import (
     AssistantMemoryUpdate,
     AssistantConfirmation,
     AssistantMessage,
+    AssistantQuickReply,
     AssistantResponse,
     CalendarCreate,
     CalendarRead,
@@ -444,6 +445,25 @@ async def assistant_chat(payload: ChatRequest, user: User = Depends(get_current_
         return await chat.handle_message(session, user, payload.text, onboarding_planning=payload.onboarding_planning)
     except chat.AssistantUnavailable:
         raise HTTPException(status_code=503, detail="Временная ошибка — попробуйте ещё раз через минуту") from None
+
+
+async def handle_quick_reply(session, user, payload: AssistantQuickReply, *, channel="web"):
+    from app.services import assignment_context
+
+    try:
+        return await assignment_context.quick_reply(session, user, payload.message_id, payload.index, channel=channel)
+    except LookupError:
+        raise HTTPException(404, tr("Ответ не найден", "Reply not found")) from None
+    except assignment_context.StaleChoice:
+        raise HTTPException(409, tr("Эта подсказка устарела. Напишите новый запрос.", "This choice is no longer active. Start a new request.")) from None
+    except chat.AssistantUnavailable:
+        raise HTTPException(503, tr("Временная ошибка — попробуйте ещё раз через минуту", "Temporary error. Try again in a minute.")) from None
+
+
+@router.post("/assistant/quick-reply")
+async def assistant_quick_reply(payload: AssistantQuickReply, user: User = Depends(get_current_user), session: AsyncSession = Depends(get_session)):
+    await limit_assistant(session, user)
+    return await handle_quick_reply(session, user, payload)
 
 
 @router.post("/assistant/topic")

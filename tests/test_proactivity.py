@@ -1,5 +1,5 @@
 """Campaign dialogue and proactive offers against a disposable migrated PostgreSQL."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -31,7 +31,8 @@ async def person(headers, client):
 
 
 def event(id, title, start, minutes=20, **kw):
-    return SimpleNamespace(id=id, title=title, start_at=start, end_at=start + timedelta(minutes=minutes), all_day=False, completed_at=None, status="confirmed", **kw)
+    return SimpleNamespace(id=id, title=title, start_at=start, end_at=start + timedelta(minutes=minutes), all_day=False,
+                           completed_at=kw.pop("completed_at", None), status="confirmed", **kw)
 
 
 def test_followup_learns_consistent_sequences_from_distinct_days():
@@ -39,7 +40,7 @@ def test_followup_learns_consistent_sequences_from_distinct_days():
     history = []
     for day in range(1, 5):
         moment = start - timedelta(days=day)
-        history += [event(day * 2, "Run", moment), event(day * 2 + 1, "Groceries", moment + timedelta(minutes=30))]
+        history += [event(day * 2, "Run", moment, completed_at=moment), event(day * 2 + 1, "Groceries", moment + timedelta(minutes=30), completed_at=moment + timedelta(hours=1))]
     assert proactivity.followup_rules(history) == [("run", "Groceries", 30)]
     assert not proactivity.followup_rules(history[:4])
     user = User(id=1, timezone="Europe/Moscow", language="en", profile={})
@@ -48,6 +49,19 @@ def test_followup_learns_consistent_sequences_from_distinct_days():
     item = offers[0]["proactivity"]["item"]
     assert item["time"] == "11:30" and item["reminder_minutes"] == 5
     assert "11:25" in offers[0]["text"]
+
+
+def test_planned_or_nonadjacent_shopping_is_not_a_learned_pattern():
+    start = datetime(2026, 11, 22, 10, tzinfo=ZoneInfo("Europe/Moscow"))
+    history = []
+    for day in range(1, 5):
+        moment = start - timedelta(days=day)
+        history.extend([
+            event(day * 3, "Run", moment, completed_at=moment),
+            event(day * 3 + 1, "Call", moment + timedelta(minutes=20), minutes=10),
+            event(day * 3 + 2, "Groceries", moment + timedelta(minutes=30), completed_at=moment + timedelta(hours=1)),
+        ])
+    assert not proactivity.followup_rules(history)
 
 
 def test_saved_running_preference_and_unknown_preferences():
@@ -304,14 +318,13 @@ async def test_marketing_invites_to_plan_only_when_tomorrow_is_open(client, user
         account.created_at = now - timedelta(days=2)
         await session.execute(update(ProductActivity).where(ProductActivity.user_id == account.id)
                               .values(created_at=account.created_at))
-        if has_task:
-            calendar = Calendar(user_id=account.id, name="Test")
-            session.add(calendar)
-            await session.flush()
-            start = datetime.combine(tomorrow, datetime.min.time(), tz) + timedelta(hours=10)
-            session.add(Event(user_id=account.id, calendar_id=calendar.id, title="Встреча",
-                              start_at=start, end_at=start + timedelta(hours=1)))
-            await session.flush()
+        calendar = Calendar(user_id=account.id, name="Test")
+        session.add(calendar)
+        await session.flush()
+        start = datetime.combine(tomorrow if has_task else now.date() - timedelta(days=2), time(10), tz)
+        session.add(Event(user_id=account.id, calendar_id=calendar.id, title="Встреча",
+                          start_at=start, end_at=start + timedelta(hours=1), completed_at=None if has_task else start))
+        await session.flush()
         await proactivity.queue_inactive_marketing(session, account, now)
         notification = await session.scalar(select(Notification).where(
             Notification.user_id == account.id, Notification.kind == "marketing"))
@@ -339,7 +352,7 @@ async def test_marketing_invites_to_plan_only_when_tomorrow_is_open(client, user
     assert reply["kind"] == "proposal"
     assert [item["date"] for item in reply["events"]] == [tomorrow.isoformat(), day_after.isoformat()]
     async with session_factory() as session:
-        assert not await session.scalar(select(Event.id).where(Event.user_id == account.id))
+        assert list(await session.scalars(select(Event.title).where(Event.user_id == account.id))) == ["Встреча"]
 
 
 @pytest.mark.parametrize("details", ["Купить продукты и проверить отчёт", "Хочу подготовить портфолио"])
@@ -368,3 +381,72 @@ async def test_onboarding_planning_can_be_skipped(client):
     assert response.status_code == 200
     assert response.json()["text"] == "Хорошо, спланируем позже."
     assert "onboarding_planning" not in response.json()
+
+
+async def test_empty_inactive_signup_does_not_get_a_marketing_notification(client, user):
+    from app.models.models import Notification, ProductActivity
+
+    headers, _ = user
+    account = await person(headers, client)
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        account = await session.get(User, account.id)
+        account.created_at = now - timedelta(days=2)
+        await session.execute(update(ProductActivity).where(ProductActivity.user_id == account.id)
+                              .values(created_at=account.created_at))
+        await proactivity.queue_inactive_marketing(session, account, now)
+        assert not await session.scalar(select(Notification.id).where(
+            Notification.user_id == account.id, Notification.kind == "marketing",
+        ))
+
+
+async def test_inactive_team_nudge_counts_only_tasks_from_the_named_team(client):
+    from app.models.models import Notification, ProductActivity, TeamTask, TeamTaskStatus
+    from tests.test_friends import person as make_person
+    from tests.test_teams import team_of
+
+    actor = await make_person(client, "Анна")
+    empty = await team_of(client, actor, name="Пустая команда")
+    first = await team_of(client, actor, name="Команда Альфа")
+    second = await team_of(client, actor, name="Команда Бета")
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        account = await session.get(User, actor["id"])
+        account.created_at = now - timedelta(days=2)
+        await session.execute(update(ProductActivity).where(ProductActivity.user_id == account.id)
+                              .values(created_at=account.created_at))
+        for team, count in ((first, 1), (second, 2)):
+            session.add_all([
+                TeamTask(team_id=team["id"], title=f"Задача {i}", created_by=account.id,
+                         status=TeamTaskStatus.DONE if i == 0 else TeamTaskStatus.TODO,
+                         completed_at=now if i == 0 else None)
+                for i in range(count)
+            ])
+        await session.flush()
+        await proactivity.queue_inactive_marketing(session, account, now)
+        notification = await session.scalar(select(Notification).where(
+            Notification.user_id == account.id, Notification.kind == "marketing",
+        ))
+        assert notification is not None
+        assert '«Команда Альфа» закрыла за неделю 1 из 1' in notification.text
+        assert '«Команда Бета» закрыла за неделю 1 из 2' in notification.text
+        assert empty["name"] not in notification.text
+        assert "Завтра пока свободно" not in notification.text
+
+
+async def test_notification_claim_expires_pre_context_marketing(client, user):
+    from app.models.models import Notification, NotificationStatus
+    from app.services import reminders
+
+    headers, _ = user
+    account = await person(headers, client)
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        queued = Notification(user_id=account.id, kind="marketing", dedupe_key=f"old-marketing:{account.id}",
+                              text="Unverified marketing", scheduled_for=now - timedelta(minutes=5),
+                              payload={"source": "inactive_proactivity"}, status=NotificationStatus.PENDING)
+        session.add(queued)
+        await session.flush()
+        claimed = await reminders.claim(session, limit=500)
+        assert queued.id not in {item["id"] for item in claimed}
+        assert queued.status == NotificationStatus.EXPIRED

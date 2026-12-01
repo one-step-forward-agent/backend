@@ -76,7 +76,7 @@ FREQUENCIES = {
 
 
 def _ask(kind: str, question: tuple[str, str], *, state: dict | None = None, replies=()) -> dict:
-    return {"kind": "answer", "text": tr(*question), "replies": list(replies),
+    return {"kind": "answer", "text": tr(*question), "replies": list(replies), "trusted_quick_replies": True,
             "guided_prompt": {"kind": kind, **(state or {})}}
 
 

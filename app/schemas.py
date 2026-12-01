@@ -485,6 +485,11 @@ class MoveRequest(BaseModel):
     date: date
 
 
+class AssistantQuickReply(BaseModel):
+    message_id: int = Field(ge=1)
+    index: int = Field(ge=0, le=200)
+
+
 class ChatRequest(BaseModel):
     text: str = Field(min_length=1, max_length=50000)
     onboarding_planning: bool = False

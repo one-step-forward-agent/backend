@@ -21,6 +21,7 @@ from app.services.ru import relative_day
 CARD = "send_draft"
 FRIEND_TASK, FRIEND_REMINDER, TEAM_TASK = "friend_task", "friend_reminder", "team_task"
 SCHEDULE_SHARE = "schedule_share"
+TEAM_SETUP = "team_setup"
 OPEN, SENT, CANCELLED = "open", "sent", "cancelled"
 MAX_TITLE = 300
 
@@ -59,6 +60,7 @@ def view(draft: SendDraft, user: User) -> dict:
         FRIEND_TASK: tr(f"📝 Отправить задачу другу **{to}**?", f"📝 Send this task to **{to}**?"),
         FRIEND_REMINDER: tr(f"🔔 Поставить напоминание другу **{to}**?", f"🔔 Set this reminder for **{to}**?"),
         TEAM_TASK: tr(f"📝 Поручить **{to}** в команде {payload.get('team', '')}?", f"📝 Assign to **{to}** in {payload.get('team', '')}?"),
+        TEAM_SETUP: tr(f"📝 Создать команду и проект и пригласить **{to}**?", f"📝 Create a team and project and invite **{to}**?"),
         SCHEDULE_SHARE: tr(f"👁 **{to}** сможет видеть эти задачи. Открыть доступ?", f"👁 Share tasks with **{to}**?"),
     }[draft.kind]
     if payload.get("update_task_id"):
@@ -68,6 +70,11 @@ def view(draft: SendDraft, user: User) -> dict:
     lines = [head, f"**{payload['title'].replace('*', '')}**", f"🕒 {when}"]
     if payload.get("description"):
         lines.append(payload["description"])
+    if draft.kind == TEAM_SETUP:
+        lines.extend((
+            tr(f"Команда: {payload['team_name']}", f"Team: {payload['team_name']}"),
+            tr(f"Проект: {payload['project_name']}", f"Project: {payload['project_name']}"),
+        ))
     if draft.kind == SCHEDULE_SHARE:
         count = len(payload['events'])
         when = tr(f"Существующих задач: {count}", f"Existing tasks: {count}")
@@ -97,7 +104,7 @@ def view(draft: SendDraft, user: User) -> dict:
         "time": (f"{moment:%H:%M}" if moment and not payload.get("all_day") else None),
         "when": when,
         "status": draft.status,
-        "actions": (["send", "cancel"] if payload.get("cancel_task") or draft.kind == SCHEDULE_SHARE else ["send", "edit", "cancel"]) if draft.status == OPEN else [],
+        "actions": (["send", "cancel"] if payload.get("cancel_task") or draft.kind in (SCHEDULE_SHARE, TEAM_SETUP) else ["send", "edit", "cancel"]) if draft.status == OPEN else [],
         "operation": "share" if draft.kind == SCHEDULE_SHARE else "cancel" if payload.get("cancel_task") else "edit" if payload.get("update_task_id") else "create",
         "text": "\n".join(lines),
     }
@@ -206,6 +213,12 @@ async def team_task(session, user, team: Team, assignee: TeamMember | None, titl
     return await _create(session, user, TEAM_TASK, payload)
 
 
+async def team_setup(session, user, friend: User, name: str, team_name: str, project_name: str, context: dict) -> dict:
+    payload = {key: context.get(key) for key in ("title", "deadline", "start", "check", "description")}
+    payload.update(friend_id=friend.id, to=name, team_name=team_name, project_name=project_name)
+    return await _create(session, user, TEAM_SETUP, payload)
+
+
 # ---------- the buttons ----------
 
 
@@ -227,6 +240,8 @@ async def edit(session: AsyncSession, user: User, draft_id: int, values: dict) -
     """«Изменить»: the title, the day (YYYY-MM-DD) and the time (HH:MM; empty — no time, not for a reminder)."""
     draft = await own(session, user, draft_id)
     _open(draft)
+    if draft.kind == TEAM_SETUP:
+        raise DraftError(tr("Для изменений отмените черновик и подготовьте поручение заново.", "To make changes, cancel the draft and prepare the assignment again."))
     if draft.kind == SCHEDULE_SHARE:
         raise DraftError(tr("Для другого набора задач отмените черновик и напишите новый запрос.", "Cancel this draft and make a new request to share a different set of tasks."))
     payload = dict(draft.payload)
@@ -281,12 +296,14 @@ async def send(session: AsyncSession, user: User, draft_id: int) -> dict:
         from app.services import schedule_sharing
 
         result = await schedule_sharing.apply_sharing(session, user, payload)
-    elif draft.kind in (FRIEND_TASK, FRIEND_REMINDER):
+    elif draft.kind in (FRIEND_TASK, FRIEND_REMINDER, TEAM_SETUP):
         friend = await session.get(User, payload["friend_id"])
         mine, theirs = await friends.pair(session, user.id, payload["friend_id"])
-        if not friend or not mine or not theirs or mine.status != FriendStatus.ACCEPTED or theirs.status != FriendStatus.ACCEPTED:
+        if not friend or not friend.is_active or not mine or not theirs or mine.status != FriendStatus.ACCEPTED or theirs.status != FriendStatus.ACCEPTED:
             raise DraftError(tr("Вы больше не друзья — отправить нельзя", "You are no longer friends — it can't be sent"))
-        if payload.get("update_task_id"):
+        if draft.kind == TEAM_SETUP:
+            result = await teams.setup_assignment(session, user, friend, payload)
+        elif payload.get("update_task_id"):
             task = await friends.own_task(session, user, payload["update_task_id"])
             if task.sender_id != user.id or task.performer_id != friend.id:
                 raise LookupError(tr("Задача не найдена", "Task not found"))

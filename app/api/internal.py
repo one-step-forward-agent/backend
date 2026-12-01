@@ -8,12 +8,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_bot
-from app.api.routes import chat_with_file, limit_assistant, limit_uploads, save_question_answer
+from app.api.routes import chat_with_file, handle_quick_reply, limit_assistant, limit_uploads, save_question_answer
 from app.core import lang
 from app.core.config import settings
 from app.core.database import get_session
 from app.models.models import Notification, User
 from app.schemas import (
+    AssistantQuickReply,
     BotAckRequest,
     BotChatRequest,
     BotGroupChatRequest,
@@ -86,6 +87,13 @@ async def chat_message(chat_id: int, payload: BotChatRequest, session: AsyncSess
         return await chat.handle_message(session, user, payload.text, channel="telegram")
     except chat.AssistantUnavailable:
         raise HTTPException(status_code=503, detail="Assistant is unavailable") from None
+
+
+@router.post("/chat/{chat_id}/quick-reply")
+async def chat_quick_reply(chat_id: int, payload: AssistantQuickReply, session: AsyncSession = Depends(get_session)):
+    user = await _user_by_chat(session, chat_id)
+    await limit_assistant(session, user)
+    return await handle_quick_reply(session, user, payload, channel="telegram")
 
 
 @router.post("/group-chat/{chat_id}")

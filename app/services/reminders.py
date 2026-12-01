@@ -354,7 +354,7 @@ async def claim(session: AsyncSession, limit: int = 50) -> list[dict]:
     now = datetime.now(timezone.utc)
     await tasks.extend_series(session, now)
     await generate_due(session, now)
-    from app.services import friends, teams
+    from app.services import friends, proactivity, teams
 
     # Execution control of friends' and teams' tasks: the start question and the "has not started" news
     await friends.queue_due(session, now)
@@ -378,6 +378,11 @@ async def claim(session: AsyncSession, limit: int = 50) -> list[dict]:
     for notification, user, reminder_settings in rows.all():
         if len(claimed) >= limit:
             break
+        payload = notification.payload or {}
+        if (notification.kind == "marketing" and payload.get("source") == "inactive_proactivity"
+                and payload.get("context_version") != proactivity.MARKETING_CONTEXT_VERSION):
+            notification.status = NotificationStatus.EXPIRED
+            continue
         if notification.kind == "level_up" and not user.rewards_enabled:
             notification.status = NotificationStatus.EXPIRED
             continue

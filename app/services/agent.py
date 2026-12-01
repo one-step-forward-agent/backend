@@ -1469,7 +1469,7 @@ def selector(op: dict) -> dict:
 
 
 async def social_operation(turn: Turn, op: dict) -> dict:
-    from app.services import friends, send_drafts, teams
+    from app.services import assignment_context, friends, send_drafts, teams
 
     if turn.team_scope:
         if op.get("team_id") not in (None, turn.team_scope) or op.get("action") != "delegate":
@@ -1523,6 +1523,22 @@ async def social_operation(turn: Turn, op: dict) -> dict:
         request = teams.parse_assignment(f"Поручи {member.name}: {op.get('task_text', '')}", people, turn.now)
         if not request:
             return {"error": "Уточни задачу и срок."}
+        if not turn.team_scope and not assignment_context.names_team(own_words(turn.text), team):
+            pals = await friends.accepted(turn.session, turn.user)
+            pair = next(((row, friend) for row, friend in pals if friend.id == member.user_id), None)
+            if pair:
+                row, friend = pair
+                words = str(op.get("task_text") or "")
+                item = friends.task_from_words(words, turn.now)
+                if item:
+                    choice = await assignment_context.offer(
+                        turn.session, turn.user, friend, friends.display_name(row, friend), words, item, turn.now,
+                        check=request["check"], description=str(op.get("description") or "")[:5000] or None,
+                    )
+                    if choice:
+                        turn.social_reply = choice
+                        return {"reply": choice}
+                return {"error": "Уточни, поручить задачу другу или в одной из общих команд."}
         turn.social_reply = await teams.assign_by_words(turn.session, turn.user, team, people, request, turn.now)
         if turn.social_reply.get("kind") == "send_draft" and op.get("description"):
             draft = await turn.session.get(SendDraft, turn.social_reply["draft_id"])
@@ -1567,7 +1583,14 @@ async def social_operation(turn: Turn, op: dict) -> dict:
                     return {"error": "Во сколько напомнить другу? Спроси время."}
                 turn.social_reply = await send_drafts.friend_reminder(turn.session, turn.user, friend, name, item["title"], start)
             else:
-                turn.social_reply = await send_drafts.friend_task(turn.session, turn.user, friend, name, item["title"], start, end, all_day, bool(op.get("shared")), None)
+                is_shared = bool(requested and requested.get("shared"))
+                choice = None
+                if not is_shared and not (requested and requested.get("friend_only")):
+                    choice = await assignment_context.offer(
+                        turn.session, turn.user, friend, name, str(op.get("task_text") or ""), item, turn.now,
+                        description=str(op.get("description") or "")[:5000] or None,
+                    )
+                turn.social_reply = choice or await send_drafts.friend_task(turn.session, turn.user, friend, name, item["title"], start, end, all_day, bool(op.get("shared")), None)
     if turn.social_reply and turn.social_reply.get("kind") == "send_draft":
         await send_drafts.supersede_correction(turn.session, turn.user, turn.text, turn.social_reply["draft_id"])
     return {"reply": turn.social_reply, "note": "Покажи этот результат. Черновик ещё не отправлен."}
@@ -1678,6 +1701,7 @@ async def distribute(turn: Turn, operations: list[dict]) -> dict:
     if len(delegates) > MAX_OPERATIONS:
         questions.append(tr(f"Разбейте документ на части не больше {MAX_OPERATIONS} задач.", f"Split the document into batches of at most {MAX_OPERATIONS} tasks."))
     cards = []
+    context_choice = None
     original = turn.text
 
     class IncompleteDistribution(Exception):
@@ -1694,6 +1718,9 @@ async def distribute(turn: Turn, operations: list[dict]) -> dict:
                     turn.text = str(op.get("task_text") or "")
                     result = await social_operation(turn, op)
                     card = result.get("reply")
+                    if card and card.get("assignment_choices"):
+                        context_choice = card
+                        raise IncompleteDistribution
                     if not card or card.get("kind") != "send_draft":
                         questions.append(tr(f"Задача {index}: ", f"Task {index}: ") + str(result.get("error") or (card or {}).get("text") or tr("Уточните исполнителя и результат.", "Please specify the performer and result.")))
                         raise IncompleteDistribution
@@ -1709,6 +1736,9 @@ async def distribute(turn: Turn, operations: list[dict]) -> dict:
             questions.append(tr("Проверьте исполнителей, задачи и даты в задании.", "Please check the recipients, tasks and dates in the specification."))
         finally:
             turn.text = original
+    if context_choice:
+        turn.social_reply = {**context_choice, "distribution_spec": original[:8000]}
+        return {"results": [{"reply": turn.social_reply}]}
     if any(questions):
         turn.social_reply = {"kind": "answer", "distribution_spec": original[:8000], "text": tr("Для распределения задач уточните техническое задание:\n", "Please clarify the specification before distributing tasks:\n") + "\n".join(f"{index}. {question}" for index, question in enumerate(dict.fromkeys(q for q in questions if q), 1)) + tr("\nНичего не отправлено. Ответьте одним сообщением — продолжим по этому заданию.", "\nNothing has been sent. Reply in one message to continue with this specification.")}
     else:

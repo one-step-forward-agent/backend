@@ -604,7 +604,12 @@ def parse_request(text: str, friends: list[tuple[Friendship, User]]) -> dict | N
             return None
         after = rest.split(None, used)[used] if len(rest.split()) > used else ""
         return {"friends": named, "words": CONNECTOR.sub("", after, count=1).strip(), "shared": False, "check": False, "reminder": True}
-    rest = text[lead.end() :]
+    from app.services.assignment_context import FRIEND_SCOPE
+
+    rest = text[lead.end() :].lstrip()
+    friend_only = bool(FRIEND_SCOPE.match(rest))
+    if friend_only:
+        rest = FRIEND_SCOPE.sub("", rest, count=1)
     noun_reminder = bool(REMINDER_NOUN.match(rest))
     if noun_reminder:
         rest = REMINDER_NOUN.sub("", rest, count=1)
@@ -629,12 +634,12 @@ def parse_request(text: str, friends: list[tuple[Friendship, User]]) -> dict | N
         after = rest.split(None, used)[used] if len(words) > used else ""
         after = CONNECTOR.sub("", after, count=1).strip()
         reminder = noun_reminder or bool(REMINDER_NOUN.match(after))
-        return {"friends": named, "words": REMINDER_NOUN.sub("", after, count=1).strip() if reminder else after, "shared": False, "check": False if reminder else check, "reminder": reminder}
+        return {"friends": named, "words": REMINDER_NOUN.sub("", after, count=1).strip() if reminder else after, "shared": False, "check": False if reminder else check, "reminder": reminder, "friend_only": friend_only}
     # "assign buy bread to Masha", "отправь купить хлеб для Маши"
     if tail := re.search(r"\s(?:to|for|для)\s+(?P<name>[\w'-]+(?:\s+[\w'-]+)?)\s*[.!]?\s*$", " " + rest, re.I):
         named, used = find_named(tail.group("name").split(), friends)
         if named and used == len(tail.group("name").split()):
-            return {"friends": named, "words": (" " + rest)[: tail.start()].strip(), "shared": False, "check": check}
+            return {"friends": named, "words": (" " + rest)[: tail.start()].strip(), "shared": False, "check": check, "friend_only": friend_only}
     return None
 
 
@@ -689,6 +694,12 @@ async def delegate_by_rules(session: AsyncSession, user: User, text: str, tz: Zo
                 ),
             }
         return await send_drafts.friend_reminder(session, user, friend, name, item["title"], start)
+    if not request.get("friend_only") and not request["shared"]:
+        from app.services import assignment_context
+
+        choice = await assignment_context.offer(session, user, friend, name, request["words"], item, now, check=request["check"])
+        if choice:
+            return choice
     return await send_drafts.friend_task(session, user, friend, name, item["title"], start, end, all_day, request["shared"], request["check"])
 
 

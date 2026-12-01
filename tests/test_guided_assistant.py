@@ -43,7 +43,7 @@ async def test_welcome_refresh_and_calendar_controls(client):
     async with session_factory() as session:
         row = await session.get(ConversationMessage, welcome["id"])
         row.content = "Привет! Я Дейла. Уникальный текст кампании.\n\n" + proactivity.planning_question(False)
-        row.reply = {**row.reply, "text": row.content, "replies": ["Позже"], "dialogue_question_id": 123}
+        row.reply = {**row.reply, "text": row.content, "replies": ["Позже"], "dialogue_question_id": 123, "trusted_quick_replies": False}
         await session.commit()
     replay = (await client.get("/api/assistant/history", headers=headers)).json()[0]
     assert replay["id"] == welcome["id"]

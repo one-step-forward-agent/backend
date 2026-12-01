@@ -343,9 +343,10 @@ async def history(session: AsyncSession, user: User, limit: int = HISTORY_LIMIT)
     from app.services import friends, proactivity, send_drafts, teams
 
     await proactivity.refresh_welcome(session, user, rows)
+    await proactivity.hide_ungrounded_offers(session, rows)
     items = [
         {"id": row.id, "role": row.role, "text": row.content, "reply": row.reply, "rating": row.rating, "created_at": row.created_at.isoformat()}
-        for row in reversed(rows)
+        for row in reversed(rows) if row.hidden_at is None
     ]
     # A friend's task answered in Telegram shows answered here too
     items = await send_drafts.refresh(session, user, items)
@@ -2124,6 +2125,8 @@ MAX_REPLY_CHARS = 60
 def with_replies(reply: dict) -> dict:
     """The answer options a reply's text ends with become its `replies`, shown as buttons that send them; the line
     itself is cut off the text."""
+    if reply.get("trusted_quick_replies") is True:
+        return reply
     for key in ("text", "answer"):
         value = reply.get(key)
         if not isinstance(value, str) or not (match := REPLIES_LINE.search(value)):
@@ -2205,11 +2208,13 @@ async def handle_message(session: AsyncSession, user: User, text: str, attachmen
     await prune_history(session, user.id)
     failed = False
     try:
-        from app.services import guided_assistant, proactivity
+        from app.services import assignment_context, guided_assistant, proactivity
 
         dialogue = None
         if not attachment and group_context is None:
-            dialogue = await guided_assistant.respond(session, user, caption, channel)
+            dialogue = await assignment_context.respond(session, user, caption)
+            if dialogue is None:
+                dialogue = await guided_assistant.respond(session, user, caption, channel)
             if dialogue is None:
                 dialogue = await proactivity.dialogue_reply(session, user, caption, onboarding_planning=onboarding_planning)
         wish = None if dialogue or attachment or group_context is not None else await research.resolve_wish(session, user, caption)

@@ -17,8 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import lang
 from app.core.database import session_factory
 from app.models.models import (
-    AssistantDraft, ConversationMessage, Event, FriendStatus, FriendTask, FriendTaskStatus,
-    Friendship, Notification, NotificationStatus, ProductActivity,
+    AssistantDraft, ConversationMessage, Event, FriendTask, FriendTaskStatus,
+    Notification, NotificationStatus, ProductActivity,
     ProactivityDelivery, ProactivityQuestion, Team, TeamMember, TeamTask, TeamTaskStatus, User,
 )
 from app.services import attribution, guided_assistant, insights, personalization, tasks
@@ -28,6 +28,7 @@ REHEARSAL = re.compile(r"доклад|выступлен|презентац|за
 RUN = re.compile(r"пробеж|бег\b|\brun(?:ning)?\b", re.I)
 SHOP = re.compile(r"магазин|продукт|\bgrocer|\bshop", re.I)
 PLANNING_REPLY = re.compile(r"^(?:план|цель|plan|goal)\s*:\s*(.*)$", re.I | re.S)
+MARKETING_CONTEXT_VERSION = 1
 MINUTES = re.compile(r"\b(\d{1,3})\s*(?:мин|minutes?|mins?)", re.I)
 
 
@@ -72,7 +73,7 @@ async def welcome(session: AsyncSession, user: User, language: str | None = None
     now = datetime.now(timezone.utc)
     reply = {
         "kind": "answer", "text": f"{text}\n\n{welcome_question(en)}", "onboarding_planning": True,
-        "replies": welcome_choices(en),
+        "replies": welcome_choices(en), "trusted_quick_replies": True,
     }
     if question is not None:
         reply["dialogue_question_id"] = question.id
@@ -95,27 +96,36 @@ def welcome_choices(en: bool) -> list[str]:
 
 async def refresh_welcome(session: AsyncSession, user: User, rows: list[ConversationMessage]) -> None:
     # Old welcome messages can still be actionable after an inbox read, until the first user reply.
-    candidate = next((row for row in rows if row.role == "assistant" and (row.reply or {}).get("replies") in (
+    legacy = [
         ["Позже"], ["Later"], ["Да, давай спланируем вместе", "Позже"], ["Yes, let's plan together", "Later"],
-    ) and (row.reply or {}).get("onboarding_planning")), None)
-    if candidate is None or any(row.role == "user" and row.id > candidate.id for row in rows):
+        welcome_choices(False), welcome_choices(True),
+        ["Да, давай спланируем вместе", *welcome_choices(False)],
+        ["Yes, let's plan together", *welcome_choices(True)],
+    ]
+    candidates = [row for row in rows if row.role == "assistant" and (row.reply or {}).get("replies") in legacy
+                  and (row.reply or {}).get("onboarding_planning") and not (row.reply or {}).get("trusted_quick_replies")]
+    if not candidates:
         return
-    delivery = await session.scalar(select(ProactivityDelivery.id).where(
-        ProactivityDelivery.user_id == user.id, ProactivityDelivery.key == "welcome", ProactivityDelivery.message_id == candidate.id,
+    welcome_id = await session.scalar(select(ProactivityDelivery.message_id).where(
+        ProactivityDelivery.user_id == user.id, ProactivityDelivery.key == "welcome",
+        ProactivityDelivery.message_id.in_([row.id for row in candidates]),
     ))
-    if not delivery:
+    candidate = next((row for row in candidates if row.id == welcome_id), None)
+    if candidate is None or any(row.role == "user" and row.id > candidate.id for row in rows):
         return
     await session.refresh(candidate, with_for_update=True)
     old = candidate.reply or {}
     replies = old.get("replies") or []
-    if candidate.hidden_at is not None or not replies or replies[-1] not in ("Позже", "Later"):
+    if candidate.hidden_at is not None or not replies or old.get("trusted_quick_replies") or replies not in legacy:
         return
-    en = replies[-1] == "Later"
-    suffix = f"\n\n{planning_question(en)}"
-    original = candidate.content.removesuffix(suffix)
-    text = f"{original}\n\n{welcome_question(en)}"
+    text = candidate.content
+    if replies[-1] in ("Позже", "Later"):
+        en = replies[-1] == "Later"
+        suffix = f"\n\n{planning_question(en)}"
+        text = f"{text.removesuffix(suffix)}\n\n{welcome_question(en)}"
+        replies = [*replies[:-1], *welcome_choices(en)]
     candidate.content = text
-    candidate.reply = {**old, "text": text, "replies": [*replies[:-1], *welcome_choices(en)]}
+    candidate.reply = {**old, "text": text, "replies": replies, "trusted_quick_replies": True}
     await session.commit()
 
 
@@ -155,12 +165,13 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboar
         r"\b(?:созвон|встреч\w*|интервью|собеседован\w*|переговор\w*|call|meeting|interview)\b",
         text, re.I,
     ) and re.search(r"\b(?:в\s*)?\d{1,2}(?::\d{2})?\b|\b(?:today|tomorrow|завтра|сегодня|в\s+понедельник|в\s+пятницу)\b", text, re.I)
-    if scheduled_conversation and not re.search(r"\b(?:удали|отмени|перенеси|создай|добавь|schedule|delete|cancel|move)\b", text, re.I):
+    preparation_context = re.search(r"\b(?:у меня|мне предстоит|предстоит|i (?:have|am preparing for)|i've got|как подготовиться|how (?:can|do) i prepare)\b", text, re.I)
+    if scheduled_conversation and preparation_context and not re.search(r"\b(?:удали|отмени|перенеси|создай|добавь|schedule|delete|cancel|move)\b", text, re.I):
         return {
             "kind": "answer",
-            "text": ("I can help you prepare for that conversation. Want me to make a short preparation plan and gather useful materials?" if en else
-                     "Могу помочь подготовиться к этому разговору. Хотите, составлю короткий план подготовки и подберу полезные материалы?"),
-            "replies": ["Составь план подготовки", "Подбери материалы", "Пока не нужно"] if not en else ["Make a preparation plan", "Find useful materials", "Not now"],
+            "text": ("What outcome do you want from the conversation? Tell me what you need to decide or discuss, and I can suggest how to prepare." if en else
+                     "Какого результата вы хотите от разговора? Напишите, что нужно обсудить или решить, и я предложу план подготовки."),
+            "replies": [],
         }
     if not re.fullmatch(r"\s*(?:да(?:,?\s+давай(?:\s+спланируем\s+вместе)?)?|ага|хочу|давай(?:\s+спланируем\s+вместе)?|yes(?:,?\s+let['’]s\s+plan\s+together)?|sure|нет|позже|no(?:,?\s+thanks)?|later)[.!\s]*", text, re.I):
         return None
@@ -194,24 +205,27 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboar
     return {
         "kind": "answer",
         "text": f"{response}\n\n{planning_question(en)}" if onboarding else response,
-        "replies": prompts,
+        "replies": prompts, "trusted_quick_replies": True,
         **({"onboarding_planning": True} if onboarding else {}),
     }
 
 
 
-def followup_rules(history: list[Event]) -> list[tuple[str, str, int]]:
-    """Repeated title pairs on >=3 different days, with consistent start-to-start timing."""
+def followup_rules(history: list[Event], tz=timezone.utc) -> list[tuple[str, str, int]]:
+    """Repeated adjacent, completed activities with the same timing on at least three dates."""
     pairs = defaultdict(list)
-    ordered = sorted((e for e in history if not e.all_day and e.status != "cancelled"), key=lambda e: e.start_at)
-    for index, first in enumerate(ordered):
-        for second in ordered[index + 1:]:
-            minutes = int((second.start_at - first.start_at).total_seconds() // 60)
-            if minutes > 180:
-                break
-            a, b = title_key(first.title), title_key(second.title)
-            if 5 <= minutes and a != b:
-                pairs[a, b].append((first.start_at.date(), minutes, second.title))
+    ordered = sorted((event for event in history if not event.all_day and event.status != "cancelled"),
+                     key=lambda event: event.start_at)
+    for first, second in zip(ordered, ordered[1:]):
+        if first.completed_at is None or second.completed_at is None or first.end_at > second.start_at:
+            continue
+        day = first.start_at.astimezone(tz).date()
+        if day != second.start_at.astimezone(tz).date():
+            continue
+        minutes = int((second.start_at - first.start_at).total_seconds() // 60)
+        trigger, followup = title_key(first.title), title_key(second.title)
+        if 5 <= minutes <= 180 and trigger and followup and trigger != followup:
+            pairs[trigger, followup].append((day, minutes, second.title))
     found = []
     for (trigger, _), samples in pairs.items():
         delay = int(median(sample[1] for sample in samples))
@@ -221,14 +235,14 @@ def followup_rules(history: list[Event]) -> list[tuple[str, str, int]]:
     return found
 
 
-def suggestion(event: Event, title: str, start: datetime, end: datetime, kind: str, text: str, reminder: int | None = None) -> dict:
+def suggestion(event: Event, title: str, start: datetime, end: datetime, kind: str, text: str, reminder: int | None = None, basis: str | None = None) -> dict:
     return {
         "key": f"{kind}:{event.id}", "kind": "answer", "text": text,
         "proactivity": {
             "status": "offered", "event_id": event.id, "source_start": event.start_at.isoformat(),
             "source_end": event.end_at.isoformat(), "source_title": event.title,
             "source_timezone": str(start.tzinfo),
-            "start": start.isoformat(), "end": end.isoformat(), "type": kind,
+            "start": start.isoformat(), "end": end.isoformat(), "type": kind, "basis": basis,
             "item": {
                 "title": title, "date": start.date().isoformat(), "time": start.strftime("%H:%M"),
                 "end_time": end.strftime("%H:%M"), "end_date": end.date().isoformat() if start.date() != end.date() else None,
@@ -244,7 +258,7 @@ def offers(user: User, history: list[Event], upcoming: list[Event], now: datetim
     now = now.astimezone(tz)
     en = user.language == "en"
     active = [e for e in upcoming if e.status != "cancelled" and e.completed_at is None]
-    rules = followup_rules(history)
+    rules = followup_rules(history, tz)
     result = []
     for event in active:
         if event.all_day:
@@ -252,7 +266,7 @@ def offers(user: User, history: list[Event], upcoming: list[Event], now: datetim
         start = event.start_at.astimezone(tz)
         if start <= now:
             continue
-        if REHEARSAL.search(event.title) and not re.search(r"репетиц|rehears", event.title, re.I):
+        if REHEARSAL.search(event.title) and not re.search(r"репетиц|rehears|подготов|сделать|написать|prepare|write|review|draft", event.title, re.I):
             begin = max(now, datetime.combine(start.date(), insights.day_start(user.profile, start.date()), tz))
             busy = [e for e in active if e.id != event.id and not e.all_day and e.start_at < start and e.end_at > begin]
             windows = insights.free_windows(busy, begin, start, minimum=20)
@@ -263,14 +277,14 @@ def offers(user: User, history: list[Event], upcoming: list[Event], now: datetim
                 text = (f"You have “{event.title}” at {start:%H:%M}. There's a free slot at {rehearsal:%H:%M}–{finish:%H:%M}. Shall we add a rehearsal?" if en else
                         f"В {start:%H:%M} — «{event.title}». Есть свободное окно {rehearsal:%H:%M}–{finish:%H:%M}. Предложить репетицию?")
                 result.append(suggestion(event, title, rehearsal, finish, "rehearsal", text))
-        matching = [(title, delay) for trigger, title, delay in rules if trigger == title_key(event.title)]
+        matching = [(title, delay, "completed_history") for trigger, title, delay in rules if trigger == title_key(event.title)]
         # Explicitly saved preferences also work before enough calendar history exists.
         if RUN.search(event.title):
             for note in personalization.notes(user):
                 delay = MINUTES.search(note)
                 if RUN.search(note) and SHOP.search(note) and delay and re.search(r"начал|start", note, re.I) and not re.search(r"\b(?:не|никогда|not|never|don't)\b", note, re.I):
-                    matching.append(("Grocery shopping" if en else "Сходить за продуктами", int(delay[1])))
-        for title, delay in matching[:1]:
+                    matching.insert(0, ("Grocery shopping" if en else "Сходить за продуктами", int(delay[1]), "saved_preference"))
+        for title, delay, basis in matching[:1]:
             if not 5 <= delay <= 180:
                 continue
             target = (event.start_at.astimezone(timezone.utc) + timedelta(minutes=delay)).astimezone(tz)
@@ -280,9 +294,17 @@ def offers(user: User, history: list[Event], upcoming: list[Event], now: datetim
                 continue
             if any(title_key(e.title) == title_key(title) and abs((e.start_at - target).total_seconds()) < 3600 for e in active):
                 continue
-            text = (f"Your usual next step after “{event.title}” is “{title}”, {delay} minutes after its start. Shall I suggest it for {target:%H:%M}, with a reminder at {target - timedelta(minutes=5):%H:%M}?" if en else
-                    f"После «{event.title}» обычно следует «{title}» через {delay} мин от начала. Предложить задачу на {target:%H:%M} с напоминанием в {target - timedelta(minutes=5):%H:%M}?")
-            result.append(suggestion(event, title, target, finish, "followup", text, reminder=5))
+            if basis == "saved_preference":
+                reason = "You saved this as a preference." if en else "Вы сохранили это как предпочтение."
+            else:
+                reason = ("Your calendar shows this sequence of completed tasks on at least three days." if en else
+                          "В календаре есть не менее трёх дней с этой последовательностью завершённых дел.")
+            reminder = target - timedelta(minutes=5)
+            text = reason + " " + (
+                f"Add “{title}” at {target:%H:%M}, {delay} minutes after “{event.title}” starts, with a reminder at {reminder:%H:%M}?" if en else
+                f"Добавить «{title}» на {target:%H:%M}, через {delay} мин после начала «{event.title}», с напоминанием в {reminder:%H:%M}?"
+            )
+            result.append(suggestion(event, title, target, finish, "followup", text, reminder=5, basis=basis))
     return result
 
 
@@ -359,13 +381,18 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
     team_task = select(TeamTask.id).join(TeamMember, TeamMember.id == TeamTask.assignee_id).where(
         TeamMember.user_id == user.id, TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]),
         TeamTask.confirm.is_distinct_from("rejected"),
-        or_(TeamTask.scheduled_day == tomorrow, (TeamTask.start_at >= tomorrow_start) & (TeamTask.start_at < tomorrow_end)),
+        or_(
+            TeamTask.scheduled_day == tomorrow, (TeamTask.start_at >= tomorrow_start) & (TeamTask.start_at < tomorrow_end),
+            TeamTask.start_at.is_(None) & TeamTask.scheduled_day.is_(None)
+            & (TeamTask.deadline_at >= tomorrow_start) & (TeamTask.deadline_at < tomorrow_end),
+        ),
     ).exists()
     pending_friend_task = select(FriendTask.id).where(
         FriendTask.performer_id == user.id, FriendTask.status == FriendTaskStatus.PENDING,
         FriendTask.start_at < tomorrow_end, FriendTask.end_at > tomorrow_start,
     ).exists()
-    ask_for_plan = not await session.scalar(select(or_(calendar_task, team_task, pending_friend_task)))
+    uses_calendar = select(Event.id).where(Event.user_id == user.id, Event.status != "cancelled").exists()
+    ask_for_plan = await session.scalar(select(uses_calendar & ~or_(calendar_task, team_task, pending_friend_task)))
     if ask_for_plan:
         offers.append(
             "Tomorrow is open. What would you like to get done over the next two days? Send me everything on your mind or tell me one goal. "
@@ -381,11 +408,16 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
         offers.append((f"You scheduled {plans_today} events on {planned_day:%b %-d}. Want help organizing them?" if en else
                        f"На {planned_day:%-d.%m} у тебя запланировано {plans_today} дел. Хочешь, помогу всё упорядочить?"))
 
+    team_calendar_copy = select(TeamTask.id).where(TeamTask.event_id == Event.id).exists()
+    friend_calendar_copy = select(FriendTask.id).where(or_(FriendTask.sender_event_id == Event.id,
+                                                          FriendTask.performer_event_id == Event.id)).exists()
     own_open = int(await session.scalar(select(func.count()).select_from(Event).where(
-        Event.user_id == user.id, Event.completed_at.is_(None), Event.status != "cancelled")) or 0)
+        Event.user_id == user.id, Event.completed_at.is_(None), Event.status != "cancelled",
+        ~team_calendar_copy, ~friend_calendar_copy)) or 0)
     team_open = int(await session.scalar(select(func.count()).select_from(TeamTask).join(
         TeamMember, TeamMember.id == TeamTask.assignee_id).where(
-        TeamMember.user_id == user.id, TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]))) or 0)
+        TeamMember.user_id == user.id, TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]),
+        TeamTask.confirm.is_distinct_from("rejected"))) or 0)
     friend_open = int(await session.scalar(select(func.count()).select_from(FriendTask).where(
         or_(FriendTask.sender_id == user.id, FriendTask.performer_id == user.id),
         FriendTask.status.in_([FriendTaskStatus.PENDING, FriendTaskStatus.ACCEPTED]),
@@ -395,50 +427,51 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
         offers.append((f"You have {pending_total} unfinished tasks, including {team_open} team and {friend_open} shared with friends. Want help closing them?" if en else
                        f"У тебя {pending_total} незавершённых задач, в том числе командных — {team_open}, связанных с друзьями — {friend_open}. Помочь их закрыть?"))
 
-    teams = list(await session.scalars(select(Team).where(Team.created_by == user.id).order_by(Team.id)))
-    if teams:
-        week_start = now - timedelta(days=7)
-        team_total = int(await session.scalar(select(func.count()).select_from(TeamTask).where(
-            TeamTask.team_id.in_([team.id for team in teams]), TeamTask.created_at >= week_start)) or 0)
-        team_done = int(await session.scalar(select(func.count()).select_from(TeamTask).where(
-            TeamTask.team_id.in_([team.id for team in teams]), TeamTask.created_at >= week_start,
-            TeamTask.completed_at.is_not(None))) or 0)
-        completion = round(team_done * 100 / team_total) if team_total else 0
-        team_name = html.escape(teams[0].name)
-        offers.append((f"Your team “{team_name}” completed {team_done} of {team_total} tasks this week ({completion}%). Want to improve the completion rate?" if en else
-                       f"Команда «{team_name}» закрыла за неделю {team_done} из {team_total} задач ({completion}%). Хочешь повысить долю выполненных задач?"))
-
-    friends = list((await session.execute(select(Friendship, User).join(User, User.id == Friendship.friend_id).where(
-        Friendship.user_id == user.id, Friendship.status == FriendStatus.ACCEPTED, User.is_active.is_(True)))).all())
-    if friends:
-        friend_counts = []
-        for friendship, friend in friends:
-            count = int(await session.scalar(select(func.count()).select_from(FriendTask).where(
-                or_(
-                    (FriendTask.sender_id == user.id) & (FriendTask.performer_id == friend.id),
-                    (FriendTask.sender_id == friend.id) & (FriendTask.performer_id == user.id),
-                ), FriendTask.status.in_([FriendTaskStatus.PENDING, FriendTaskStatus.ACCEPTED]),
-                FriendTask.is_reminder.is_(False))) or 0)
-            name = html.escape(friendship.nickname or friend.name or ("your friend" if en else "друг"))
-            friend_counts.append((count, friend.id, name))
-        least = min(friend_counts, key=lambda item: (item[0], item[1]))
-        most = max(friend_counts, key=lambda item: (item[0], -item[1]))
-        offers.append((f"Want me to help plan something fun with {least[2]}?" if en else
-                       f"Хочешь, помогу придумать, как провести время с {least[2]}?"))
-        offers.append((f"Great memories deserve more than a chat scroll. Open a shared space for photos and plans with {most[2]}." if en else
-                       f"Ты и {most[2]} можете хранить общие фото и планы в Дейле. Всё важное будет под рукой, даже если переписка давно ушла вверх."))
+    week_start = now - timedelta(days=7)
+    total = func.count(TeamTask.id)
+    done = total.filter(TeamTask.completed_at.is_not(None))
+    active_teams = await session.execute(
+        select(Team.name, total, done)
+        .join(TeamTask, TeamTask.team_id == Team.id)
+        .join(TeamMember, TeamMember.team_id == Team.id)
+        .where(Team.created_by == user.id, TeamMember.user_id == user.id, TeamTask.created_at >= week_start)
+        .group_by(Team.id, Team.name).order_by(total.desc(), Team.id).limit(3)
+    )
+    for name, team_total, team_done in active_teams:
+        completion = round(team_done * 100 / team_total)
+        team_name = html.escape(name)
+        summary = (f"Your team “{team_name}” completed {team_done} of {team_total} tasks this week ({completion}%)." if en else
+                   f"Команда «{team_name}» закрыла за неделю {team_done} из {team_total} задач ({completion}%).")
+        if team_done < team_total:
+            summary += " Want to review what is still open?" if en else " Хочешь посмотреть, что осталось открытым?"
+        offers.append(summary)
 
     if not offers:
-        offers.append("Want help planning your day or finishing a task?" if en else "Хочешь, помогу спланировать день или завершить задачу?")
+        return
     prefix = "💡 A little help from Deyla" if en else "💡 Дейла может помочь"
     site = '<a href="https://deyla.tech">Open Deyla</a>' if en else '<a href="https://deyla.tech">Открыть Дейлу</a>'
     text = "\n\n".join((prefix, *offers, site))
     session.add(Notification(
         user_id=user.id, kind="marketing", dedupe_key=dedupe_key, text=text,
         scheduled_for=now, expires_at=tomorrow_start if ask_for_plan else now + timedelta(days=2),
-        status=NotificationStatus.PENDING, payload={"source": "inactive_proactivity"},
+        status=NotificationStatus.PENDING, payload={"source": "inactive_proactivity", "context_version": MARKETING_CONTEXT_VERSION},
     ))
     await session.flush()
+
+
+def ungrounded_followup(data: dict) -> bool:
+    return data.get("type") == "followup" and data.get("basis") not in ("saved_preference", "completed_history")
+
+
+async def hide_ungrounded_offers(session: AsyncSession, rows: list[ConversationMessage]) -> None:
+    stale = [row for row in rows if row.role == "assistant" and
+             (data := (row.reply or {}).get("proactivity") or {}).get("status") == "offered" and ungrounded_followup(data)]
+    if not stale:
+        return
+    now = datetime.now(timezone.utc)
+    for row in stale:
+        row.hidden_at = now
+    await session.commit()
 
 
 async def make_proposal(session: AsyncSession, user: User, message_id: int) -> dict:
@@ -447,7 +480,7 @@ async def make_proposal(session: AsyncSession, user: User, message_id: int) -> d
     await session.refresh(user, with_for_update=True)
     message = await session.scalar(select(ConversationMessage).where(ConversationMessage.id == message_id, ConversationMessage.user_id == user.id, ConversationMessage.hidden_at.is_(None)))
     data = (message.reply or {}).get("proactivity") if message else None
-    if not data or data.get("status") != "offered":
+    if not data or data.get("status") != "offered" or ungrounded_followup(data):
         raise LookupError("Offer unavailable")
     event = await session.get(Event, data["event_id"])
     now = datetime.now(timezone.utc)

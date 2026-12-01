@@ -93,7 +93,7 @@ async def common_tags(session: AsyncSession, user_id: int, other_ids: list[int])
     return found
 
 
-async def create_team(session: AsyncSession, user: User, name: str, tag: str | None, my_name: str | None) -> dict:
+async def add_team(session: AsyncSession, user: User, name: str, tag: str | None, my_name: str | None) -> Team:
     name = clean_name(name, 100)
     if not name:
         raise TeamError(tr("Назовите команду", "Name the team"))
@@ -123,6 +123,12 @@ async def create_team(session: AsyncSession, user: User, name: str, tag: str | N
         suffix_number += 1
     own = clean_name(my_name or friends.own_name(user))
     session.add(TeamMember(team_id=team.id, user_id=user.id, name=own, name_key=key_of(own), role="admin"))
+    await session.flush()
+    return team
+
+
+async def create_team(session: AsyncSession, user: User, name: str, tag: str | None, my_name: str | None) -> dict:
+    team = await add_team(session, user, name, tag, my_name)
     await session.commit()
     return await team_view(session, user, team.id)
 
@@ -210,6 +216,44 @@ async def create_invite(session: AsyncSession, user: User, team_id: int, note: s
     return invite_view(invite)
 
 
+async def setup_assignment(session: AsyncSession, user: User, friend: User, payload: dict) -> dict:
+    """Create the workspace and a recipient-bound invitation in the draft's single transaction."""
+    deadline, start = (datetime.fromisoformat(payload[key]) if payload.get(key) else None for key in ("deadline", "start"))
+    now = datetime.now(timezone.utc)
+    if any(moment and moment <= now for moment in (deadline, start)):
+        raise TeamError(tr("Срок или время задачи уже прошли. Подготовьте новое поручение.",
+                           "The due date or start time has passed. Prepare a new assignment."))
+    project_name = clean_name(payload["project_name"], 200)
+    if not project_name:
+        raise TeamError(tr("Назовите проект", "Name the project"))
+    # Serialize creations initiated from separate team setup drafts by the same sender.
+    await session.refresh(user, with_for_update=True)
+    team = await add_team(session, user, payload["team_name"], None, None)
+    project = Project(team_id=team.id, name=project_name)
+    session.add(project)
+    await session.flush()
+    task = await create_task(session, user, team, payload["title"], None, deadline, start, project.id,
+                             payload.get("description"), payload.get("check"), commit=False)
+    invite = TeamInvite(team_id=team.id, token=secrets.token_urlsafe(24), created_by=user.id,
+                        recipient_user_id=friend.id, pending_task_id=task.id, expires_at=now + INVITE_LIFETIME)
+    session.add(invite)
+    await session.flush()
+    join_url = invite_view(invite)["url"]
+    public_url = join_url if settings.public_app_url else f"https://deyla.tech{join_url}"
+
+    def invitation():
+        text = tr(f"{friends.own_name(user)} приглашает вас в команду «{team.name}». После вступления вы сможете принять или отклонить поручение.",
+                  f"{friends.own_name(user)} invites you to the team “{team.name}.” After joining, you can accept or decline the assignment.")
+        return {"kind": "team_invite", "team_id": team.id, "join_url": join_url, "text": f"{text}\n{public_url}"}
+
+    await friends.post(session, friend, invitation, f"team-invite:{invite.id}", expires=invite.expires_at)
+    return {
+        "kind": "team_setup", "team_id": team.id, "project_id": project.id, "task_id": task.id, "join_url": join_url,
+        "text": tr(f"Команда «{team.name}» и проект «{project.name}» созданы. Приглашение отправлено. Поручение станет доступно после вступления.",
+                   f"Team “{team.name}” and project “{project.name}” are ready. The invitation was sent. The assignment becomes available after joining."),
+    }
+
+
 def invite_view(invite: TeamInvite) -> dict:
     now = datetime.now(timezone.utc)
     state = "used" if invite.used_at else "revoked" if invite.revoked_at else "expired" if invite.expires_at <= now else "active"
@@ -241,10 +285,10 @@ async def revoke_invite(session: AsyncSession, user: User, team_id: int, invite_
     await session.commit()
 
 
-async def usable_invite(session: AsyncSession, token: str) -> tuple[TeamInvite, Team]:
+async def usable_invite(session: AsyncSession, token: str, user: User) -> tuple[TeamInvite, Team]:
     invite = await session.scalar(select(TeamInvite).where(TeamInvite.token == token).with_for_update())
     team = await session.get(Team, invite.team_id) if invite else None
-    if not invite or not team or invite.revoked_at:
+    if not invite or not team or invite.revoked_at or invite.recipient_user_id not in (None, user.id):
         raise LookupError(tr("Ссылка недействительна — попросите новую у администратора команды", "The link is not valid — ask the team's admin for a new one"))
     if invite.used_at:
         raise TeamError(tr("По этой ссылке уже вступили — ссылка действует для одного человека", "Someone has already joined with this link — it works for one person"))
@@ -254,20 +298,28 @@ async def usable_invite(session: AsyncSession, token: str) -> tuple[TeamInvite, 
 
 
 async def invite_info(session: AsyncSession, user: User, token: str) -> dict:
-    invite, team = await usable_invite(session, token)
+    invite, team = await usable_invite(session, token, user)
     joined = await session.scalar(select(TeamMember.id).where(TeamMember.team_id == team.id, TeamMember.user_id == user.id))
     return {"team": {"id": team.id, "name": team.name, "tag": team.tag}, "already_member": bool(joined), "suggested_name": friends.own_name(user), "expires_at": invite.expires_at.isoformat()}
 
 
 async def join(session: AsyncSession, user: User, token: str, name: str) -> dict:
-    invite, team = await usable_invite(session, token)
+    invite, team = await usable_invite(session, token, user)
     if await session.scalar(select(TeamMember.id).where(TeamMember.team_id == team.id, TeamMember.user_id == user.id)):
         raise TeamError(tr("Вы уже в этой команде", "You are already in this team"))
     await check_name_free(session, team.id, name)
     name = clean_name(name)
-    session.add(TeamMember(team_id=team.id, user_id=user.id, name=name, name_key=key_of(name), role="member"))
+    member = TeamMember(team_id=team.id, user_id=user.id, name=name, name_key=key_of(name), role="member")
+    session.add(member)
     invite.used_by = user.id
     invite.used_at = datetime.now(timezone.utc)
+    if invite.pending_task_id is not None:
+        await session.flush()
+        task = await session.get(TeamTask, invite.pending_task_id, with_for_update=True)
+        giver = await session.get(User, task.created_by) if task and task.created_by else None
+        if task and giver and task.team_id == team.id and task.assignee_id is None and task.status == TeamTaskStatus.TODO:
+            if await session.scalar(select(TeamMember.id).where(TeamMember.team_id == team.id, TeamMember.user_id == giver.id)):
+                await assign(session, team, task, member, giver)
     await session.commit()
     return await team_view(session, user, team.id)
 
@@ -427,6 +479,7 @@ def task_view(task: TeamTask, people: dict[int, TeamMember], project_names: dict
         "deadline_at": task.deadline_at.astimezone(tz).isoformat() if task.deadline_at else None,
         "start_at": task.start_at.astimezone(tz).isoformat() if task.start_at else None,
         "scheduled_day": task.scheduled_day.isoformat() if task.scheduled_day else None,
+        "needs_schedule": needs_schedule(task),
         "status": task.status,
         "confirm": task.confirm,
         "check": task.check_enabled,
@@ -462,6 +515,8 @@ async def create_task(
     project_id: int | None = None,
     description: str | None = None,
     check: bool | None = None,
+    *,
+    commit: bool = True,
 ) -> TeamTask:
     title = clean_name(title, 300)
     if not title:
@@ -484,7 +539,8 @@ async def create_task(
     await session.flush()
     if assignee:
         await assign(session, team, task, assignee, user)
-    await session.commit()
+    if commit:
+        await session.commit()
     return task
 
 
@@ -546,6 +602,10 @@ TASK_HEADLINES = {
     ("creator", "done"): ("🎉 **{assignee}** выполняет задачу", "🎉 **{assignee}** has done the task"),
 }
 LIVE_TASK_EVENTS = {"assigned", "auto", "ask", "created"}
+
+
+def needs_schedule(task: TeamTask) -> bool:
+    return task.confirm == "pending" and task.start_at is None and task.deadline_at is None and task.scheduled_day is None
 
 
 def task_actions(task: TeamTask, role: str, event: str, now: datetime) -> list[str]:
@@ -611,6 +671,7 @@ def task_card(task: TeamTask, team: Team, viewer: User, other: str, event: str, 
         "start_at": task.start_at.astimezone(tz).isoformat() if task.start_at else None,
         "deadline_at": task.deadline_at.astimezone(tz).isoformat() if task.deadline_at else None,
         "scheduled_day": task.scheduled_day.isoformat() if task.scheduled_day else None,
+        "needs_schedule": role == "assignee" and needs_schedule(task),
         "text": "\n".join(lines),
     }
 
