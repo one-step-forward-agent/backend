@@ -340,8 +340,9 @@ async def history(session: AsyncSession, user: User, limit: int = HISTORY_LIMIT)
             .limit(limit)
         )
     )
-    from app.services import friends, send_drafts, teams
+    from app.services import friends, proactivity, send_drafts, teams
 
+    await proactivity.refresh_welcome(session, user, rows)
     items = [
         {"id": row.id, "role": row.role, "text": row.content, "reply": row.reply, "rating": row.rating, "created_at": row.created_at.isoformat()}
         for row in reversed(rows)
@@ -1750,6 +1751,7 @@ async def confirm_draft(session: AsyncSession, user: User, draft_id: int, scope:
         counts = dict(rows.all())
     reply = {
         "kind": "updated" if changed and not firsts else "created",
+        **({"goal_plan": True} if any("goal_step_id" in item for item in items) else {}),
         "events": [event_view(event, tz, repeats=max(0, counts.get(event.series_id, 1) - 1)) for event in firsts]
         + [event_view(event, tz) for event in changed],
         "event_ids": ids,
@@ -2203,11 +2205,13 @@ async def handle_message(session: AsyncSession, user: User, text: str, attachmen
     await prune_history(session, user.id)
     failed = False
     try:
-        from app.services import proactivity
+        from app.services import guided_assistant, proactivity
 
-        dialogue = None if attachment or group_context is not None else await proactivity.dialogue_reply(
-            session, user, caption, onboarding_planning=onboarding_planning,
-        )
+        dialogue = None
+        if not attachment and group_context is None:
+            dialogue = await guided_assistant.respond(session, user, caption, channel)
+            if dialogue is None:
+                dialogue = await proactivity.dialogue_reply(session, user, caption, onboarding_planning=onboarding_planning)
         wish = None if dialogue or attachment or group_context is not None else await research.resolve_wish(session, user, caption)
         if dialogue is not None:
             reply = dialogue

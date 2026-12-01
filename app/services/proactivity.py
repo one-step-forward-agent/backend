@@ -21,7 +21,7 @@ from app.models.models import (
     Friendship, Notification, NotificationStatus, ProductActivity,
     ProactivityDelivery, ProactivityQuestion, Team, TeamMember, TeamTask, TeamTaskStatus, User,
 )
-from app.services import attribution, insights, personalization, tasks
+from app.services import attribution, guided_assistant, insights, personalization, tasks
 
 logger = logging.getLogger(__name__)
 REHEARSAL = re.compile(r"доклад|выступлен|презентац|защит[аыу]|\b(?:presentation|speech|talk|report)\b", re.I)
@@ -71,15 +71,52 @@ async def welcome(session: AsyncSession, user: User, language: str | None = None
         text += " " + ((question.text_en or question.text) if en else question.text)
     now = datetime.now(timezone.utc)
     reply = {
-        "kind": "answer", "text": f"{text}\n\n{planning_question(en)}", "onboarding_planning": True,
-        "replies": ["Later" if en else "Позже"],
+        "kind": "answer", "text": f"{text}\n\n{welcome_question(en)}", "onboarding_planning": True,
+        "replies": welcome_choices(en),
     }
     if question is not None:
         reply["dialogue_question_id"] = question.id
         session.add(ProactivityDelivery(user_id=user.id, key=f"question:{question.id}", created_at=now))
     if targeted:
-        reply["replies"] = ["Yes, let's plan together" if en else "Да, давай спланируем вместе", *reply["replies"]]
+        reply["replies"].insert(0, "Yes, let's plan together" if en else "Да, давай спланируем вместе")
     await deliver(session, user, "welcome", reply, now)
+
+
+def welcome_question(en: bool) -> str:
+    return (
+        "What’s the most urgent thing you need to do? Tell me your nearest deadline or describe one important goal."
+        if en else "Что сейчас самое срочное и важное? Напиши ближайший дедлайн или назови одну цель."
+    )
+
+
+def welcome_choices(en: bool) -> list[str]:
+    return [label[int(en)] for label in guided_assistant.WELCOME_CHOICES]
+
+
+async def refresh_welcome(session: AsyncSession, user: User, rows: list[ConversationMessage]) -> None:
+    # Old welcome messages can still be actionable after an inbox read, until the first user reply.
+    candidate = next((row for row in rows if row.role == "assistant" and (row.reply or {}).get("replies") in (
+        ["Позже"], ["Later"], ["Да, давай спланируем вместе", "Позже"], ["Yes, let's plan together", "Later"],
+    ) and (row.reply or {}).get("onboarding_planning")), None)
+    if candidate is None or any(row.role == "user" and row.id > candidate.id for row in rows):
+        return
+    delivery = await session.scalar(select(ProactivityDelivery.id).where(
+        ProactivityDelivery.user_id == user.id, ProactivityDelivery.key == "welcome", ProactivityDelivery.message_id == candidate.id,
+    ))
+    if not delivery:
+        return
+    await session.refresh(candidate, with_for_update=True)
+    old = candidate.reply or {}
+    replies = old.get("replies") or []
+    if candidate.hidden_at is not None or not replies or replies[-1] not in ("Позже", "Later"):
+        return
+    en = replies[-1] == "Later"
+    suffix = f"\n\n{planning_question(en)}"
+    original = candidate.content.removesuffix(suffix)
+    text = f"{original}\n\n{welcome_question(en)}"
+    candidate.content = text
+    candidate.reply = {**old, "text": text, "replies": [*replies[:-1], *welcome_choices(en)]}
+    await session.commit()
 
 
 def planning_question(en: bool) -> str:
@@ -103,7 +140,8 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboar
     planning = PLANNING_REPLY.fullmatch(text)
     state = await goal_planning.pending(session, user)
     explicit = goal_planning.EXPLICIT.match(text) or (not state and goal_planning.GOAL_INTENT.search(text)) or (goal_planning.TRAVEL.search(text) and goal_planning.TRAVEL_REQUEST.search(text) and not state)
-    if planning or explicit or (state or onboarding_planning) and not chat.command(text) and not text.startswith("/"):
+    is_other_action = chat.command(text) or guided_assistant.UNRELATED_START.match(text) or chat.is_delete_request(text) or chat.is_complete_request(text) or chat.is_change_request(text)
+    if planning or explicit or (state or onboarding_planning) and not is_other_action:
         details = (planning[1] if planning else text).strip()
         if planning_declined(details) or goal_planning.DECLINE.fullmatch(details):
             return {"kind": "answer", "text": "Okay, we can plan later." if en else "Хорошо, спланируем позже."}

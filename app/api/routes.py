@@ -435,7 +435,9 @@ async def delete_tag(tag_id: int, user: User = Depends(get_current_user), sessio
 
 @router.post("/assistant/chat")
 async def assistant_chat(payload: ChatRequest, user: User = Depends(get_current_user), session: AsyncSession = Depends(get_session)):
-    if not chat.command(payload.text):
+    from app.services.guided_assistant import REFINE
+
+    if not chat.command(payload.text) and not REFINE.fullmatch(payload.text.strip()):
         # Quick commands ("Сегодня", "Статистика") need no model and are never limited
         await limit_assistant(session, user, payload.text)
     try:

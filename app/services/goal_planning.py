@@ -101,6 +101,38 @@ def travel_place(text, known):
     return match[1] if match else None
 
 
+DEPARTURE_TRANSPORTS = (
+    (re.compile(r"вылет|самол[её]т|авиабилет|аэропорт|flight|plane|airport", re.I),
+     ("Подготовиться к вылету", "Prepare for your flight"),
+     ("Сверьте билет, правила багажа и время регистрации. Запланируйте трансфер в аэропорт с запасом.",
+      "Check the ticket, baggage rules and check-in time. Allow extra time for the airport transfer.")),
+    (re.compile(r"поезд(?:ом|е|а|у)?\b|железнодорож|\btrain\b", re.I),
+     ("Подготовиться к отправлению поезда", "Prepare for your train departure"),
+     ("Сверьте билет, вокзал и номер поезда. Проверьте путь к платформе и оставьте время на посадку.",
+      "Check the ticket, station and train number. Find your platform and leave time to board.")),
+    (re.compile(r"паром|отплыти|\bferr(?:y|ies)\b", re.I),
+     ("Подготовиться к отправлению парома", "Prepare for your ferry departure"),
+     ("Сверьте билет, терминал и время посадки. Проверьте правила для багажа и транспорта.",
+      "Check your ticket, terminal and boarding time. Review the rules for luggage and vehicles.")),
+)
+RETURN_LEG = re.compile(r"(?:обратн\w*|обратно|возвращ\w*|\b(?:return|back)\b)[^.!?;\n]{0,55}", re.I)
+
+
+def departure_step(text):
+    return_legs = RETURN_LEG.findall(text)
+    candidates = " ".join(return_legs) or text
+    transport = next(((title, explanation) for pattern, title, explanation in DEPARTURE_TRANSPORTS
+                      if pattern.search(candidates)), None)
+    if transport is not None:
+        title, explanation = transport
+    else:
+        title = ("Собраться к отъезду", "Prepare for departure")
+        explanation = ("Сверьте багаж, время выезда и дорогу до места отправления.",
+                       "Check luggage, departure time and directions to your departure point.")
+    return tr(*title), tr(*explanation), tr("Останется запас перед обратной дорогой.",
+                                           "You leave a buffer for the return journey.")
+
+
 def travel_steps(text, start, duration, destination):
     sea = SEA.search(text)
     coast_days = min(2, duration) if sea else 0
@@ -135,7 +167,7 @@ def travel_steps(text, start, duration, destination):
         if duration > 20:
             continue  # The shared draft editor accepts 40 rows.
         if i == duration - 1:
-            afternoon = (tr("Собраться к отъезду", "Prepare for departure"), tr("Сверьте багаж, время выезда и дорогу до вокзала или аэропорта.", "Check luggage, departure time and the journey to the station or airport."), tr("Останется запас перед обратной дорогой.", "You leave a buffer for the return journey."))
+            afternoon = departure_step(text)
         elif i >= duration - coast_days:
             afternoon = (tr("Отдых на побережье", "Afternoon on the coast"), tr("Оставьте свободный блок для пляжа или набережной.", "Reserve the afternoon for the beach or waterfront."), tr("Полноценный отдых после переездов.", "Time to unwind after travelling."))
         elif landmarks and i == 0:
@@ -207,10 +239,11 @@ async def public_reference(topic, en):
     return None
 
 
-def allocate(steps, start, end, profile, events, now, arrival=None, departure=None, hours=None):
+def allocate(steps, start, end, profile, events, now, arrival=None, departure=None, hours=None, *, ordered=False):
     """Place exact commitments first, then flexible work in input order without moving existing events."""
     busy = [(e.start_at, e.end_at) for e in events if e.status != "cancelled" and (not e.all_day or e.is_fixed or e.imported)]
     slots = {}
+    earliest = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
     for idx, step in sorted(enumerate(steps), key=lambda pair: not pair[1].fixed):
         for offset in range((end - start).days + 1):
             day = start + timedelta(days=offset)
@@ -227,7 +260,7 @@ def allocate(steps, start, end, profile, events, now, arrival=None, departure=No
                     begin, finish = desired, desired + timedelta(minutes=step.minutes)
                 else:
                     begin = max(begin, desired)
-            begin = max(begin, now.replace(second=0, microsecond=0) + timedelta(minutes=1))
+            begin = max(begin, earliest)
             if arrival and day == start:
                 begin = max(begin, datetime.combine(day, arrival, now.tzinfo))
             if departure and day == end:
@@ -241,6 +274,8 @@ def allocate(steps, start, end, profile, events, now, arrival=None, departure=No
             if begin + duration <= finish:
                 slots[idx] = (begin, begin + duration)
                 busy.append(slots[idx])
+                if ordered:
+                    earliest = begin + duration
                 break
         if idx not in slots:
             return None
@@ -252,19 +287,22 @@ def clarification(goal, answers, question, field="travel"):
             "goal_clarification": {"goal": goal, "answers": list(answers), "field": field}}
 
 
-async def pending(session, user):
+async def pending(session, user, *, key="goal_clarification", within=None):
     # Inbox polling can insert an unsolicited offer between the question and its answer.
     from sqlalchemy import func
     previous_user = select(func.max(ConversationMessage.id)).where(
         ConversationMessage.user_id == user.id, ConversationMessage.role == "user",
         ConversationMessage.hidden_at.is_(None)).scalar_subquery()
-    replies = await session.scalars(select(ConversationMessage.reply).where(
+    candidates = select(ConversationMessage.reply).where(
         ConversationMessage.user_id == user.id, ConversationMessage.hidden_at.is_(None),
-        ConversationMessage.role == "assistant", ConversationMessage.id > func.coalesce(previous_user, 0)
-    ).order_by(ConversationMessage.id.desc()))
+        ConversationMessage.role == "assistant", ConversationMessage.id > func.coalesce(previous_user, 0),
+    )
+    if within is not None:
+        candidates = candidates.where(ConversationMessage.created_at >= func.now() - within)
+    replies = await session.scalars(candidates.order_by(ConversationMessage.id.desc()))
     for reply in replies:
-        if isinstance(reply, dict) and "goal_clarification" in reply:
-            return reply["goal_clarification"]
+        if isinstance(reply, dict) and key in reply:
+            return reply[key]
     return None
 
 
@@ -366,14 +404,6 @@ async def plan(session, user, goal, answers=(), *, field=None, two_day=False):
     slots = allocate(steps, start, end, user.profile or {}, events, now, arrival, departure, hours)
     if not slots:
         return clarification(goal, answers, tr("Для всех шагов не хватает свободного времени. Укажите другие даты или уточните доступное время.", "There is not enough free time for all steps. What other dates or available hours could work?"), "slots")
-    items = []
-    for idx, (step, (begin, finish)) in enumerate(zip(steps, slots)):
-        parsed = dates.Parsed(date=begin.date(), time=begin.time(), end_time=finish.time())
-        item = chat.build_item(step.title, parsed, now, fixed=step.fixed)
-        item.update(goal_step_id=idx, explanation=step.explanation, benefit=step.benefit,
-                    description=f"{step.explanation}\n{step.benefit}")
-        items.append(item)
-    draft = await chat.create_draft(session, user, items)
     note = tr("Время предложено по вашему календарю. Проверьте шаги перед сохранением.", "The suggested times fit your calendar. Review the steps before saving.")
     if with_assumption:
         note += " " + tr(f"Точные даты не указаны; предполагаю начало {start:%d.%m.%Y}.", f"No exact dates supplied; assuming a start on {start:%Y-%m-%d}.")
@@ -383,4 +413,118 @@ async def plan(session, user, goal, answers=(), *, field=None, two_day=False):
             note += "\n" + tr("Справка", "Background") + f" ({topic}): {source['text']} {source['url']}"
         else:
             note += " " + tr("Веб-справку получить не удалось.", "Online background information was unavailable.")
-    return chat.proposal(draft, tz, answer=tr("План по вашей цели", "Your goal plan"), note=note)
+    return await _step_proposal(session, user, steps, slots, now, tr("План по вашей цели", "Your goal plan"), note)
+
+
+async def _step_proposal(session, user, steps, slots, now, title, note):
+    from app.services import chat
+
+    items = []
+    for idx, (step, (begin, finish)) in enumerate(zip(steps, slots)):
+        parsed = dates.Parsed(date=begin.date(), time=begin.time(), end_time=finish.time())
+        item = chat.build_item(step.title, parsed, now, fixed=step.fixed)
+        item.update(goal_step_id=idx, explanation=step.explanation, benefit=step.benefit,
+                    description=f"{step.explanation}\n{step.benefit}")
+        items.append(item)
+    draft = await chat.create_draft(session, user, items)
+    return chat.proposal(draft, now.tzinfo, answer=title, note=note)
+
+
+WORKOUT_PATTERNS = {
+    "run": re.compile(r"бег|пробеж|run(?:ning)?", re.I),
+    "strength": re.compile(r"силов|гантел|тренаж[её]р|strength|weights|gym", re.I),
+}
+
+
+def workout_steps(focus, count, start, clock):
+    if WORKOUT_PATTERNS["run"].search(focus):
+        main = tr("Чередуйте лёгкий бег и ходьбу. Держите темп, при котором ещё можно разговаривать.",
+                  "Alternate easy running with walking. Keep a pace at which you can still talk.")
+    elif WORKOUT_PATTERNS["strength"].search(focus):
+        main = tr("Выберите несколько знакомых упражнений. Начните с лёгкой нагрузки и записывайте подходы.",
+                  "Choose a few familiar exercises. Start with a light load and log your sets.")
+    else:
+        main = tr("Выберите несколько знакомых движений по своей цели. Начните легко и уделите внимание технике.",
+                  "Choose a few familiar movements for your goal. Start easy and focus on technique.")
+    warmup = tr("Начните с пяти минут лёгкой разминки.", "Start with five minutes of gentle warm-up.")
+    first = tr("Запишите длительность и ощущения, чтобы выбрать нагрузку на следующую тренировку.",
+               "Log the duration and how you felt so you can choose the next session's effort.")
+    followup = tr("Сравните ощущения с прошлой тренировкой и решите, сохранять ли ту же нагрузку.",
+                  "Compare how you felt with last time and decide whether to keep the same effort.")
+    recovery = tr("Сделайте лёгкую прогулку или мягкую разминку вместо интенсивной нагрузки.",
+                  "Take an easy walk or do gentle mobility work.")
+    steps = []
+    for index in range(count):
+        day = start + timedelta(days=index * 7 // count)
+        light = count > 4 and index % 2 == 1
+        label = tr("Лёгкое восстановление", "Easy recovery") if light else tr("Тренировка", "Workout")
+        steps.append(Step(f"{label} {index + 1} · {focus}", recovery if light else f"{warmup} {main}",
+                          first if index == 0 else followup, 20 if light else 30, day, clock))
+    return steps
+
+
+def work_steps(result, now):
+    if any(re.search(pattern, result, re.I) for pattern, _, _ in TEMPLATES):
+        return project_steps(result, now)[0]
+    return [
+        Step(tr("Сверить требования", "Check the brief") + f" · {result}",
+             tr("Уточните, кому нужен результат, в каком формате его ждут и что обязательно должно войти.",
+                "Check who needs the result, the expected format and what must be included."),
+             tr("Ясно, что нужно подготовить к сроку.", "You know what must be ready by the deadline."), 20),
+        Step(tr("Подготовить рабочую версию", "Prepare a working version") + f" · {result}",
+             tr("Соберите исходные данные, выполните главный пункт и отметьте вопросы, которые мешают закончить.",
+                "Gather your inputs, complete the main part and flag anything that blocks completion."),
+             tr("Есть версия, которую можно проверить или показать.", "There is a version to review or share."), 40),
+        Step(tr("Проверить и передать результат", "Review and hand off the result") + f" · {result}",
+             tr("Сверьте итог с требованиями, проверьте файлы и ссылки, отправьте результат получателю.",
+                "Review the requirements, check files and links, and send the result to the recipient."),
+             tr("Получатель получает проверенный результат к сроку.", "The recipient gets a checked result by the deadline."), 20),
+    ]
+
+
+async def guided_plan(session, user, result, now, *, deadline=None, clock=None, sessions=None, start=None):
+    if sessions is None:
+        start, end = now.date(), deadline
+        steps = work_steps(result, now)
+        title = tr("Рабочий план", "Work plan")
+    else:
+        start = start or now.date() + timedelta(days=1)
+        end = start + timedelta(days=6)
+        steps = workout_steps(result, sessions, start, clock)
+        title = tr("План тренировок на неделю", "Workout plan for the week")
+    if not now.date() <= start <= end <= now.date() + timedelta(days=365):
+        return None
+    tz = now.tzinfo
+    events = await tasks.events_between(
+        session, user, datetime.combine(start, time.min, tz), datetime.combine(end + timedelta(days=1), time.min, tz), limit=10000,
+    )
+    slots = allocate(steps, start, end, user.profile or {}, events, now, departure=clock if sessions is None else None,
+                     ordered=sessions is None)
+    if not slots:
+        return None
+    note = tr("Время предложено по вашему календарю. Проверьте шаги перед сохранением.",
+              "The suggested times fit your calendar. Review the steps before saving.")
+    return await _step_proposal(session, user, steps, slots, now, title, note)
+
+
+def refinement(title, has_deadline):
+    if has_deadline:
+        return [
+            tr("Уточните формат сдачи и проверьте, какие материалы уже есть.", "Check the delivery format and gather what you already have."),
+            tr("Отведите первый свободный блок на черновик и вынесите вопросы отдельным списком.",
+               "Use your first free block for a draft and keep a list of open questions."),
+            tr("Оставьте перед сроком время на проверку и передачу результата.", "Leave time before the deadline to review and deliver."),
+        ]
+    if re.search(r"трениров|восстановлени|workout|recovery", title, re.I):
+        return [
+            tr("Подготовьте место и начните с лёгкой разминки.", "Set up your space and start with a gentle warm-up."),
+            tr("Выполните знакомые движения в комфортном темпе и снизьте нагрузку, если она слишком высокая.",
+               "Do familiar movements at a comfortable pace and lower the effort if needed."),
+            tr("Запишите продолжительность и ощущения для следующей тренировки.", "Log duration and how you felt for your next session."),
+        ]
+    return [
+        tr("Запишите, какой результат должен быть готов к концу этого шага.", "Write down what should be ready at the end of this step."),
+        tr("Соберите нужные материалы и выполните первую часть, которую можно проверить.",
+           "Gather what you need and finish the first part you can check."),
+        tr("Сверьте результат с требованиями и отметьте следующий шаг.", "Check the result against the requirements and note the next step."),
+    ]
