@@ -1,7 +1,8 @@
 from datetime import date, datetime, time
 from enum import StrEnum
+from uuid import UUID
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer, SmallInteger, String, Text, Time, UniqueConstraint, func, event
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, Time, UniqueConstraint, Uuid, func, event
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
@@ -676,6 +677,36 @@ class ProductActivity(Base):
     user_id: Mapped[int] = mapped_column(Integer, index=True)
     kind: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class ProductJourney(Base):
+    __tablename__ = "product_journeys"
+    __table_args__ = (
+        Index("ix_product_journeys_user_started", "user_id", "started_at"),
+        Index("ix_product_journeys_utm", "utm", postgresql_using="gin"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    utm: Mapped[dict[str, str]] = mapped_column(JSONB, default=dict, server_default="{}")
+
+
+class ProductJourneyVisit(Base):
+    __tablename__ = "product_journey_visits"
+    __table_args__ = (
+        CheckConstraint("visit_index BETWEEN 0 AND 199", name="ck_product_journey_visit_index"),
+        CheckConstraint("active_ms BETWEEN 0 AND 86400000", name="ck_product_journey_active_ms"),
+    )
+
+    journey_id: Mapped[UUID] = mapped_column(ForeignKey("product_journeys.id", ondelete="CASCADE"), primary_key=True)
+    visit_index: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    page: Mapped[str] = mapped_column(String(80))
+    route: Mapped[str] = mapped_column(String(120))
+    entered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    active_ms: Mapped[int] = mapped_column(Integer)
+    transition_action: Mapped[str | None] = mapped_column(String(120))
 
 
 class MetricRegistration(Base):

@@ -12,7 +12,7 @@ import json
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -29,12 +29,16 @@ from app.core.errors import said
 from app.core.dataenc import ENCRYPTED_COLUMNS, EncryptedJSON
 from app.models.models import AdminNote, Notification, ResearchAnswer, ResearchQuestion, User
 from app.services import reminders
-from app.services import admin_analytics
+from app.services import admin_analytics, journeys
+from app.journey_schemas import CohortKey, JourneyAnalytics, JourneySort, UtmValue
 from app.analytics_schemas import AnalyticsResponse
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
-HIDDEN_TABLES = {"admin_notes", "shared_storage_entries", "shared_storage_favorites"}
+HIDDEN_TABLES = {
+    "admin_notes", "shared_storage_entries", "shared_storage_favorites",
+    "product_journeys", "product_journey_visits",
+}
 HIDDEN_COLUMNS = {
     "users": {"password_hash", "telegram_link_code", "email_hash"},
     "integrations": {"credentials_encrypted"},
@@ -203,6 +207,49 @@ async def read_analytics(
     await session.execute(select(func.set_config("statement_timeout", "15000", True)))
     return await admin_analytics.metrics(session, await _available_tables(session), start_date, end_date,
                                          timezone_name, definition, model)
+
+
+class JourneyFilters(BaseModel):
+    start_date: date
+    end_date: date
+    timezone: str = Field(default="Europe/Berlin", max_length=80)
+    user_id: int | None = Field(default=None, gt=0, le=2_147_483_647)
+    mode: Literal["individual", "cohorts"] = "individual"
+    sort: JourneySort = "recent"
+    limit: int = Field(default=20, ge=1, le=100)
+    cohort: CohortKey = "all"
+    utm_source: UtmValue | None = None
+    utm_medium: UtmValue | None = None
+    utm_campaign: UtmValue | None = None
+    utm_group: UtmValue | None = None
+    utm_content: UtmValue | None = None
+    utm_term: UtmValue | None = None
+
+
+@router.get("/analytics/journeys", response_model=JourneyAnalytics)
+async def read_journey_analytics(
+    request: Request,
+    response: Response,
+    filters: Annotated[JourneyFilters, Query()],
+    _: User = Depends(get_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    no_store = {"Cache-Control": "no-store"}
+    try:
+        lower, upper = admin_analytics.bounds(filters.start_date, filters.end_date, filters.timezone)
+    except (ValueError, ZoneInfoNotFoundError, OverflowError):
+        raise HTTPException(422, said(request, "Проверьте часовой пояс и период (не более 731 дня)"),
+                            headers=no_store) from None
+    utm = {key: value for key, value in filters.model_dump(exclude_none=True).items() if key.startswith("utm_")}
+    response.headers.update(no_store)
+    try:
+        return await journeys.read_journeys(
+            session, lower, upper, filters.user_id, utm, filters.sort, filters.limit,
+            filters.cohort if filters.mode == "cohorts" else None, pseudonym,
+        )
+    except journeys.JourneyRangeTooLarge:
+        raise HTTPException(422, said(request, "Сократите период или уточните фильтры для сравнения когорт."),
+                            headers=no_store) from None
 
 
 # ─── The shared note ──────────────────────────────────────────────────────────
