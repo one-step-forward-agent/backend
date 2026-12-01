@@ -113,7 +113,7 @@ def similar_groups(by_cohort: dict[str | None, dict[Signature, SignatureSupport]
                 break
             members = remaining.intersection(neighbours[representative])
             groups.append(SimilarityGroup(representative, {
-                member: neighbours[representative][member] for member in sorted(members),
+                member: neighbours[representative][member] for member in sorted(members)
             }))
             remaining.difference_update(members)
         results[cohort] = groups

@@ -259,3 +259,83 @@ async def test_real_registration_cookie_claims_same_tab_landing_and_app_path(cli
     assert response.status_code == 200, response.text
     row, = response.json()["journeys"]
     assert row["user_id"] == actor_id and [page["page"] for page in row["visits"]] == ["Start", "TodayPage"]
+
+
+async def test_all_journeys_cursor_keeps_equal_start_times_and_filters(client, actors):
+    (_, admin), (actor_id, actor), (_, _) = actors
+    now = datetime.now(timezone.utc) - timedelta(minutes=5)
+    campaign = uuid4().hex
+    for index in range(5):
+        body = snapshot(uuid4(), now + timedelta(seconds=index // 2), 0, "Start", "/",
+                        utm={"utm_campaign": campaign})
+        response = await client.post(INGEST, headers=actor if index % 2 else {}, json=body)
+        assert response.status_code == 204, response.text
+
+    params = filters(now.date(), utm_campaign=campaign, mode="all", limit=2,
+                     sort="duration_asc", user_id=actor_id)
+    all_journeys = []
+    cursors = []
+    for expected in [2, 2, 1]:
+        response = await client.get(ANALYTICS, headers=admin, params=params)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert len(data["journeys"]) == expected
+        assert data["coverage"]["matched_journeys"] == 5
+        all_journeys.extend(data["journeys"])
+        if data["next_cursor"]:
+            cursors.append(data["next_cursor"])
+            params["cursor"] = data["next_cursor"]
+    assert data["next_cursor"] is None
+    assert len({journey["id"] for journey in all_journeys}) == 5
+    assert [journey["started_at"] for journey in all_journeys] == sorted(
+        (journey["started_at"] for journey in all_journeys), reverse=True,
+    )
+    assert {journey["user_id"] for journey in all_journeys} == {actor_id, None}
+    mismatch = await client.get(ANALYTICS, headers=admin, params={
+        **params, "cursor": cursors[0], "utm_campaign": uuid4().hex,
+    })
+    assert mismatch.status_code == 422
+
+
+async def test_similar_paths_aggregate_disjoint_routes_and_show_deviation(client, actors):
+    (_, admin), (_, first_user), (_, second_user) = actors
+    now = datetime.now(timezone.utc) - timedelta(minutes=5)
+    campaign = uuid4().hex
+    start, login = ("Start", "/"), ("LoginPage", "/login")
+    calendar, today = ("CalendarPage", "/app/calendar"), ("TodayPage", "/app")
+    task, account = ("TasksPage", "/app/tasks"), ("AccountPage", "/app/account")
+    anchor = [start, login, calendar, today]
+    routes = [
+        (first_user, anchor), ({}, anchor),
+        (second_user, [start, login, calendar, task]),
+        ({}, [start, login, account, calendar, today]),
+        ({}, [account, task]),
+    ]
+    for offset, (headers, route) in enumerate(routes):
+        journey = uuid4()
+        for index, page in enumerate(route):
+            stamp = now + timedelta(seconds=offset * 20 + index)
+            response = await client.post(INGEST, headers=headers, json=snapshot(
+                journey, stamp, index, *page, utm={"utm_campaign": campaign},
+                active_ms=(offset + 1) * 1_000,
+                transition_action="go.calendar" if page == login else None,
+            ))
+            assert response.status_code == 204, response.text
+
+    response = await client.get(ANALYTICS, headers=admin, params=filters(
+        now.date(), mode="cohorts", pattern_mode="similar", utm_campaign=campaign,
+    ))
+    assert response.status_code == 200, response.text
+    group, = response.json()["patterns"]
+    assert group["count"] == 4 and group["cohort_journeys"] == 5
+    assert group["mean_deviation"] == pytest.approx(0.1125)
+    assert group["max_deviation"] == 0.25
+    assert group["deviations"] == [
+        {"deviation": 0.0, "count": 2}, {"deviation": 0.2, "count": 1},
+        {"deviation": 0.25, "count": 1},
+    ]
+    steps = group["visits"]
+    assert [step["page"] for step in steps] == [page for page, _ in anchor]
+    assert [step["support"] for step in steps] == [4, 4, 4, 3]
+    assert steps[0]["active_ms"] == 2_500
+    assert steps[1]["transition_actions"] == [{"action": "go.calendar", "count": 3}]
