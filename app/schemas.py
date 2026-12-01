@@ -487,6 +487,7 @@ class MoveRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     text: str = Field(min_length=1, max_length=50000)
+    onboarding_planning: bool = False
 
 
 class RatingRequest(BaseModel):

@@ -1,14 +1,14 @@
 """Proactive dialogue from campaign questions and observed planning habits.
 
-No model calls and no calendar writes: an offer becomes a normal confirmable draft
-only after the owner opens it. A user row lock and delivery keys prevent duplicates.
+The worker queues offers without calling the model. A planning reply can create a
+confirmable draft in the ordinary chat flow. A user row lock and delivery keys prevent duplicates.
 """
 import asyncio
 import html
 import logging
 import re
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from statistics import median
 
 from sqlalchemy import func, or_, select
@@ -19,7 +19,7 @@ from app.core.database import session_factory
 from app.models.models import (
     AssistantDraft, ConversationMessage, Event, FriendStatus, FriendTask, FriendTaskStatus,
     Friendship, Notification, NotificationStatus, ProductActivity,
-    ProactivityDelivery, ProactivityQuestion, Team, TeamMember, TeamTask, User,
+    ProactivityDelivery, ProactivityQuestion, Team, TeamMember, TeamTask, TeamTaskStatus, User,
 )
 from app.services import attribution, insights, personalization, tasks
 
@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 REHEARSAL = re.compile(r"доклад|выступлен|презентац|защит[аыу]|\b(?:presentation|speech|talk|report)\b", re.I)
 RUN = re.compile(r"пробеж|бег\b|\brun(?:ning)?\b", re.I)
 SHOP = re.compile(r"магазин|продукт|\bgrocer|\bshop", re.I)
+PLANNING_REPLY = re.compile(r"^(?:план|цель|plan|goal)\s*:\s*(.*)$", re.I | re.S)
 MINUTES = re.compile(r"\b(\d{1,3})\s*(?:мин|minutes?|mins?)", re.I)
 
 
@@ -61,24 +62,57 @@ async def welcome(session: AsyncSession, user: User, language: str | None = None
     if "welcome" in seen:
         return
     question = await choose_question(session, user, seen)
-    if question is None:
-        return
     if language:
         user.language = lang.from_header(language)
     en = user.language == "en"
-    text = (question.text_en or question.text) if en else question.text
+    targeted = question is not None and bool(question.group_id or question.scenario)
+    text = "Hi! I'm Deyla." if en else "Привет! Я Дейла."
+    if targeted:
+        text += " " + ((question.text_en or question.text) if en else question.text)
     now = datetime.now(timezone.utc)
-    await deliver(session, user, "welcome", {
-        "kind": "answer", "text": ("Hi! I'm Deyla. " if en else "Привет! Я Дейла. ") + text,
-        "replies": ["Yes, let's plan together" if en else "Да, давай спланируем вместе"],
-        "dialogue_question_id": question.id,
-    }, now)
-    session.add(ProactivityDelivery(user_id=user.id, key=f"question:{question.id}", created_at=now))
+    reply = {
+        "kind": "answer", "text": f"{text}\n\n{planning_question(en)}", "onboarding_planning": True,
+        "replies": ["Later" if en else "Позже"],
+    }
+    if question is not None:
+        reply["dialogue_question_id"] = question.id
+        session.add(ProactivityDelivery(user_id=user.id, key=f"question:{question.id}", created_at=now))
+    if targeted:
+        reply["replies"] = ["Yes, let's plan together" if en else "Да, давай спланируем вместе", *reply["replies"]]
+    await deliver(session, user, "welcome", reply, now)
 
 
-async def dialogue_reply(session: AsyncSession, user: User, text: str) -> dict | None:
-    """Continue short replies to campaign prompts and offer a useful next step for plans."""
+def planning_question(en: bool) -> str:
+    return (
+        "What would you like to get done tomorrow and the day after? Send me everything on your mind or tell me one goal. "
+        "I’ll put together a plan." if en else
+        "Что хочешь успеть завтра и послезавтра? Напиши всё, что крутится в голове, или назови одну цель. "
+        "Я разложу это по шагам и предложу план."
+    )
+
+
+def planning_declined(text: str) -> bool:
+    return bool(re.fullmatch(r"(?:нет|позже|не сейчас|no|later|not now)[.!]?", text, re.I))
+
+
+async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboarding_planning: bool = False) -> dict | None:
+    """Continue short replies to campaign prompts and start a plan from an explicit reply."""
+    from app.services import chat, goal_planning
+
     en = user.language == "en"
+    planning = PLANNING_REPLY.fullmatch(text)
+    state = await goal_planning.pending(session, user)
+    explicit = goal_planning.EXPLICIT.match(text) or (not state and goal_planning.GOAL_INTENT.search(text)) or (goal_planning.TRAVEL.search(text) and goal_planning.TRAVEL_REQUEST.search(text) and not state)
+    if planning or explicit or (state or onboarding_planning) and not chat.command(text) and not text.startswith("/"):
+        details = (planning[1] if planning else text).strip()
+        if planning_declined(details) or goal_planning.DECLINE.fullmatch(details):
+            return {"kind": "answer", "text": "Okay, we can plan later." if en else "Хорошо, спланируем позже."}
+        if not details or re.fullmatch(r"(?:да(?:,? давай спланируем вместе)?|ага|давай|хочу|yes(?:,? let[’']s plan together)?|sure|okay|ok)[.!]?", details, re.I):
+            return {"kind": "answer", "text": planning_question(en), "onboarding_planning": True,
+                    **({"goal_clarification": state} if state else {})}
+        if state and not planning and not explicit:
+            return await goal_planning.plan(session, user, state["goal"], [*state.get("answers", [])[-4:], details[:2000]], field=state.get("field"))
+        return await goal_planning.plan(session, user, details, two_day=bool(planning and re.match(r"^(?:план|plan)", text, re.I) and not onboarding_planning))
     scheduled_conversation = re.search(
         r"\b(?:созвон|встреч\w*|интервью|собеседован\w*|переговор\w*|call|meeting|interview)\b",
         text, re.I,
@@ -96,6 +130,9 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str) -> dict |
         ConversationMessage.user_id == user.id, ConversationMessage.hidden_at.is_(None),
     ).order_by(ConversationMessage.created_at.desc(), ConversationMessage.id.desc()).limit(1))
     question_id = (last.reply or {}).get("dialogue_question_id") if last and last.role == "assistant" else None
+    onboarding = bool(last and last.role == "assistant" and (last.reply or {}).get("onboarding_planning"))
+    if onboarding and planning_declined(text):
+        return {"kind": "answer", "text": "Okay, we can plan later." if en else "Хорошо, спланируем позже."}
     if not question_id:
         return None
     if re.match(r"\s*(?:нет|позже|no\b|later)", text, re.I):
@@ -112,12 +149,17 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str) -> dict |
             prompts = ["Help me plan today's work", "Show this week's deadlines", "Help me distribute tasks in my team"] if en else ["Помоги спланировать рабочий день", "Покажи дедлайны этой недели", "Помоги распределить задачи в моей команде"]
         else:
             prompts = ["Help me plan today", "Show free time today", "Help me break a big task into steps", "Remind me in 30 minutes to take a break", "Help me plan work with my team"] if en else ["Помоги составить план на сегодня", "Покажи свободное время на сегодня", "Помоги разбить большую задачу на шаги", "Напомни через 30 минут сделать перерыв", "Помоги спланировать работу с моей командой"]
+    response = (
+        "Choose where to start: your calendar, tasks, reminders or team planning. Tap a prompt or describe your task. I’ll show calendar changes as a draft to confirm." if en else
+        "Выбери, с чего начнём: календарь, задачи, напоминания или планы команды. Нажми на подсказку или опиши свою задачу. Изменения календаря покажу черновиком для подтверждения."
+    )
     return {
         "kind": "answer",
-        "text": ("Choose where to start: your calendar, tasks, reminders or team planning. Tap a prompt or describe your task. I'll show calendar changes as a draft to confirm." if en else
-                 "Выбери, с чего начнём: календарь, задачи, напоминания или планы команды. Нажми на подсказку или опиши свою задачу. Изменения календаря покажу черновиком для подтверждения."),
+        "text": f"{response}\n\n{planning_question(en)}" if onboarding else response,
         "replies": prompts,
+        **({"onboarding_planning": True} if onboarding else {}),
     }
+
 
 
 def followup_rules(history: list[Event]) -> list[tuple[str, str, int]]:
@@ -251,8 +293,6 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
     """Queue one personalized Telegram nudge per inactive local day."""
     if not user.telegram_chat_id:
         return
-    from app.models.models import TeamTaskStatus
-
     latest_chat = await session.scalar(select(func.max(ConversationMessage.created_at)).where(
         ConversationMessage.user_id == user.id, ConversationMessage.role == "user"))
     latest_action = await session.scalar(select(func.max(ProductActivity.created_at)).where(ProductActivity.user_id == user.id))
@@ -271,6 +311,31 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
 
     en = user.language == "en"
     offers: list[str] = []
+    tomorrow = local_now.date() + timedelta(days=1)
+    tomorrow_start = datetime.combine(tomorrow, time.min, tz)
+    tomorrow_end = datetime.combine(tomorrow + timedelta(days=1), time.min, tz)
+    calendar_task = select(Event.id).where(
+        Event.user_id == user.id, Event.start_at < tomorrow_end, Event.end_at > tomorrow_start,
+        Event.completed_at.is_(None), Event.status != "cancelled",
+    ).exists()
+    team_task = select(TeamTask.id).join(TeamMember, TeamMember.id == TeamTask.assignee_id).where(
+        TeamMember.user_id == user.id, TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]),
+        TeamTask.confirm.is_distinct_from("rejected"),
+        or_(TeamTask.scheduled_day == tomorrow, (TeamTask.start_at >= tomorrow_start) & (TeamTask.start_at < tomorrow_end)),
+    ).exists()
+    pending_friend_task = select(FriendTask.id).where(
+        FriendTask.performer_id == user.id, FriendTask.status == FriendTaskStatus.PENDING,
+        FriendTask.start_at < tomorrow_end, FriendTask.end_at > tomorrow_start,
+    ).exists()
+    ask_for_plan = not await session.scalar(select(or_(calendar_task, team_task, pending_friend_task)))
+    if ask_for_plan:
+        offers.append(
+            "Tomorrow is open. What would you like to get done over the next two days? Send me everything on your mind or tell me one goal. "
+            "I’ll turn it into a plan. Reply here or start a message with “Plan: …”." if en else
+            "Завтра пока свободно. Что хочешь успеть за ближайшие два дня? Выгрузи всё, что крутится в голове, или назови одну цель. "
+            "Я разложу это по шагам и предложу план. Ответь на это сообщение или начни новое с «План: …»."
+        )
+
     plans_today = int(await session.scalar(select(func.count()).select_from(Event).where(
         Event.user_id == user.id, Event.start_at >= day_start, Event.start_at < day_end,
         Event.status != "cancelled")) or 0)
@@ -322,16 +387,17 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
         most = max(friend_counts, key=lambda item: (item[0], -item[1]))
         offers.append((f"Want me to help plan something fun with {least[2]}?" if en else
                        f"Хочешь, помогу придумать, как провести время с {least[2]}?"))
-        offers.append((f"Want us to save shared photos and plans with {most[2]} in a shared space?" if en else
-                       f"Хочешь, будем сохранять общие фото и планы с {most[2]} в общее хранилище?"))
+        offers.append((f"Great memories deserve more than a chat scroll. Open a shared space for photos and plans with {most[2]}." if en else
+                       f"Ты и {most[2]} можете хранить общие фото и планы в Дейле. Всё важное будет под рукой, даже если переписка давно ушла вверх."))
 
     if not offers:
         offers.append("Want help planning your day or finishing a task?" if en else "Хочешь, помогу спланировать день или завершить задачу?")
     prefix = "💡 A little help from Deyla" if en else "💡 Дейла может помочь"
-    text = prefix + "\n\n" + "\n\n".join(offers)
+    site = '<a href="https://deyla.tech">Open Deyla</a>' if en else '<a href="https://deyla.tech">Открыть Дейлу</a>'
+    text = "\n\n".join((prefix, *offers, site))
     session.add(Notification(
         user_id=user.id, kind="marketing", dedupe_key=dedupe_key, text=text,
-        scheduled_for=now, expires_at=now + timedelta(days=2),
+        scheduled_for=now, expires_at=tomorrow_start if ask_for_plan else now + timedelta(days=2),
         status=NotificationStatus.PENDING, payload={"source": "inactive_proactivity"},
     ))
     await session.flush()

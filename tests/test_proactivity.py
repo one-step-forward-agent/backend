@@ -5,7 +5,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 
 from app.core.database import session_factory
 from app.models.models import ConversationMessage, Event, ProactivityDelivery, ProactivityQuestion, User
@@ -285,3 +285,86 @@ async def test_dashboard_authorization_validation_and_campaign_sheet(client):
     sheet = (await client.get("/api/admin/tables/campaign_attribution", headers=headers)).json()
     assert sheet["foreign_keys"] == [{"column": "user_id", "table": "users", "target": "id"}]
     assert (await client.delete(f"/api/admin/proactivity/questions/{q['id']}", headers=headers)).status_code == 204
+
+
+@pytest.mark.parametrize("has_task", [False, True])
+async def test_marketing_invites_to_plan_only_when_tomorrow_is_open(client, user, fake_gigachat, monkeypatch, has_task):
+    from app.models.models import Calendar, Notification, ProductActivity
+    from services.gigachat import GigaChatClient
+    from tests.conftest import BOT_HEADERS
+
+    headers, chat_id = user
+    account = await person(headers, client)
+    tz = ZoneInfo(account.timezone)
+    now = datetime.now(tz)
+    tomorrow = now.date() + timedelta(days=1)
+    day_after = tomorrow + timedelta(days=1)
+    async with session_factory() as session:
+        account = await session.get(User, account.id)
+        account.created_at = now - timedelta(days=2)
+        await session.execute(update(ProductActivity).where(ProductActivity.user_id == account.id)
+                              .values(created_at=account.created_at))
+        if has_task:
+            calendar = Calendar(user_id=account.id, name="Test")
+            session.add(calendar)
+            await session.flush()
+            start = datetime.combine(tomorrow, datetime.min.time(), tz) + timedelta(hours=10)
+            session.add(Event(user_id=account.id, calendar_id=calendar.id, title="Встреча",
+                              start_at=start, end_at=start + timedelta(hours=1)))
+            await session.flush()
+        await proactivity.queue_inactive_marketing(session, account, now)
+        notification = await session.scalar(select(Notification).where(
+            Notification.user_id == account.id, Notification.kind == "marketing"))
+        assert notification is not None
+        assert '<a href="https://deyla.tech">' in notification.text
+        assert ("План: …" in notification.text) is not has_task
+        await session.commit()
+
+    if has_task:
+        return
+
+    async def breakdown(_self, request, facts):
+        assert "Сдать отчёт" in request
+        assert facts["start"] == tomorrow.isoformat()
+        assert facts["deadline"] == day_after.isoformat()
+        return {"steps": [
+            {"title": "Собрать цифры", "date": tomorrow.isoformat(), "time": None},
+            {"title": "Сдать отчёт", "date": day_after.isoformat(), "time": None},
+        ]}
+
+    monkeypatch.setattr(GigaChatClient, "breakdown", breakdown)
+    response = await client.post(f"/internal/bot/chat/{chat_id}", headers=BOT_HEADERS, json={"text": "План: Сдать отчёт"})
+    assert response.status_code == 200, response.text
+    reply = response.json()
+    assert reply["kind"] == "proposal"
+    assert [item["date"] for item in reply["events"]] == [tomorrow.isoformat(), day_after.isoformat()]
+    async with session_factory() as session:
+        assert not await session.scalar(select(Event.id).where(Event.user_id == account.id))
+
+
+@pytest.mark.parametrize("details", ["Купить продукты и проверить отчёт", "Хочу подготовить портфолио"])
+async def test_onboarding_welcome_turns_plain_text_into_a_plan(client, fake_gigachat, monkeypatch, details):
+    from services.gigachat import GigaChatClient
+
+    headers = await register(client)
+    history = (await client.get("/api/assistant/history", headers=headers)).json()
+    assert history[-1]["reply"]["onboarding_planning"] is True
+    assert "назови одну цель" in history[-1]["text"]
+
+    async def breakdown(_self, request, facts):
+        assert details in request
+        assert (datetime.fromisoformat(facts["deadline"]) - datetime.fromisoformat(facts["start"])).days == 1
+        return {"steps": [{"title": "Собрать материалы", "date": facts["start"]}]}
+
+    monkeypatch.setattr(GigaChatClient, "breakdown", breakdown)
+    response = await client.post("/api/assistant/chat", headers=headers, json={"text": details, "onboarding_planning": True})
+    assert response.status_code == 200 and response.json()["kind"] == "proposal", response.text
+    assert not (await client.get("/api/events", headers=headers)).json()
+
+
+async def test_onboarding_planning_can_be_skipped(client):
+    headers = await register(client)
+    response = await client.post("/api/assistant/chat", headers=headers, json={"text": "Позже"})
+    assert response.status_code == 200
+    assert response.json()["text"] == "Хорошо, спланируем позже."
+    assert "onboarding_planning" not in response.json()

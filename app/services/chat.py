@@ -1303,6 +1303,7 @@ def proposal(draft: AssistantDraft, tz: ZoneInfo, answer: str | None = None, not
                                   "The repeat changes from the selected occurrence onward; earlier occurrences stay."))
     return {
         "kind": "proposal",
+        **({"goal_plan": True} if any("goal_step_id" in item for item in draft.items) else {}),
         "draft_id": draft.id,
         "events": [item_view(item, index, tz) for index, item in enumerate(draft.items)],
         "answer": answer,
@@ -1555,7 +1556,19 @@ async def replace_items(session: AsyncSession, user: User, draft_id: int, items:
     tz = tasks.local_tz(user)
     now = datetime.now(tz)
     originals = {item["event_id"]: item for item in draft.items if isinstance(item.get("event_id"), int)}
-    cleaned = [item for item in (validate_item(raw, now, originals) for raw in items[:MAX_DRAFT_ITEMS]) if item]
+    steps = {item["goal_step_id"]: item for item in draft.items if "goal_step_id" in item}
+    cleaned = []
+    for raw in items[:MAX_DRAFT_ITEMS]:
+        item = validate_item(raw, now, originals)
+        if item is None:
+            continue
+        step_id = raw.get("goal_step_id")
+        if step_id is None and type(raw.get("index")) is int and 0 <= raw["index"] < len(draft.items):
+            step_id = draft.items[raw["index"]].get("goal_step_id")
+        if type(step_id) is int and step_id in steps:
+            original = steps.pop(step_id)
+            item.update({key: original[key] for key in ("goal_step_id", "explanation", "benefit")})
+        cleaned.append(item)
     if not cleaned:
         raise ValueError(tr("Нужна хотя бы одна задача с названием и датой", "At least one task with a title and a date is needed"))
     if len(draft.items) == len(cleaned) == 1 and draft.items[0].get("proactivity_source"):
@@ -2161,7 +2174,7 @@ def simple_task(text: str, now: datetime) -> list[dict]:
     return local_items(text, now)
 
 
-async def handle_message(session: AsyncSession, user: User, text: str, attachment=None, voice: dict | None = None, channel: str = "web", group_context: str | None = None) -> dict:
+async def handle_message(session: AsyncSession, user: User, text: str, attachment=None, voice: dict | None = None, channel: str = "web", group_context: str | None = None, *, onboarding_planning: bool = False) -> dict:
     """One message of the chat (the site's and Telegram's are the same). `attachment`: a file read by
     app.services.attachments; the chat shows its name with the caption, the assistant reads its text.
     `voice`: a recorded voice message ({"id", "duration"} of kept_files) — the chat shows it as audio, `text` is
@@ -2192,7 +2205,9 @@ async def handle_message(session: AsyncSession, user: User, text: str, attachmen
     try:
         from app.services import proactivity
 
-        dialogue = None if attachment or group_context is not None else await proactivity.dialogue_reply(session, user, caption)
+        dialogue = None if attachment or group_context is not None else await proactivity.dialogue_reply(
+            session, user, caption, onboarding_planning=onboarding_planning,
+        )
         wish = None if dialogue or attachment or group_context is not None else await research.resolve_wish(session, user, caption)
         if dialogue is not None:
             reply = dialogue
@@ -2695,12 +2710,12 @@ BREAKDOWN_UNCLEAR = (
 )
 
 
-async def breakdown_request(session: AsyncSession, user: User, text: str, tz: ZoneInfo) -> dict:
+async def breakdown_request(session: AsyncSession, user: User, text: str, tz: ZoneInfo, *, window: tuple[date, date] | None = None) -> dict:
     """A big task ("подготовиться к экзамену 20 октября") split into steps laid out over the days before it,
     shown as a draft: the user sees how it fits the calendar, edits and saves it."""
     if not settings.llm_enabled:
         return {"kind": "answer", "text": tr(BREAKDOWN_UNAVAILABLE, BREAKDOWN_UNAVAILABLE_EN)}
-    found = await breakdown_items(session, user, text, tz)
+    found = await breakdown_items(session, user, text, tz, window=window)
     if isinstance(found, str):
         return {"kind": "answer", "text": found}
     items, answer = found
@@ -2708,20 +2723,23 @@ async def breakdown_request(session: AsyncSession, user: User, text: str, tz: Zo
     return proposal(draft, tz, answer=honest(answer), note=tr("Так шаги лягут в календарь. Поправьте, удалите лишнее и сохраните.", "This is how the steps fit the calendar. Adjust them, remove what you don't need and save."))
 
 
-async def breakdown_items(session: AsyncSession, user: User, text: str, tz: ZoneInfo) -> tuple[list[dict], str | None] | str:
+async def breakdown_items(session: AsyncSession, user: User, text: str, tz: ZoneInfo, *, window: tuple[date, date] | None = None) -> tuple[list[dict], str | None] | str:
     """The steps of a big task as draft items with the model's explanation, or a message why there are none."""
     from app.services import insights
 
     now = datetime.now(tz)
     today = now.date()
-    deadline_text, rest = take_deadline(text, now)
-    deadline = _iso_date(deadline_text) or dates.parse(rest, now).date
-    if deadline is None or deadline < today:
-        deadline = today + timedelta(days=BREAKDOWN_DEFAULT_DAYS)
-    deadline = min(deadline, today + timedelta(days=BREAKDOWN_MAX_DAYS))
     profile = user.profile or {}
-    start = today if now.time() < insights.day_end(profile, today) else today + timedelta(days=1)
-    start = min(start, deadline)
+    if window is not None:
+        start, deadline = window
+    else:
+        deadline_text, rest = take_deadline(text, now)
+        deadline = _iso_date(deadline_text) or dates.parse(rest, now).date
+        if deadline is None or deadline < today:
+            deadline = today + timedelta(days=BREAKDOWN_DEFAULT_DAYS)
+        deadline = min(deadline, today + timedelta(days=BREAKDOWN_MAX_DAYS))
+        start = today if now.time() < insights.day_end(profile, today) else today + timedelta(days=1)
+        start = min(start, deadline)
     events = await tasks.events_between(session, user, datetime.combine(start, time.min, tz), datetime.combine(deadline + timedelta(days=1), time.min, tz), limit=2000)
     days = []
     for offset in range((deadline - start).days + 1):

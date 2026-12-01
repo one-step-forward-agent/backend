@@ -439,7 +439,7 @@ async def assistant_chat(payload: ChatRequest, user: User = Depends(get_current_
         # Quick commands ("Сегодня", "Статистика") need no model and are never limited
         await limit_assistant(session, user, payload.text)
     try:
-        return await chat.handle_message(session, user, payload.text)
+        return await chat.handle_message(session, user, payload.text, onboarding_planning=payload.onboarding_planning)
     except chat.AssistantUnavailable:
         raise HTTPException(status_code=503, detail="Временная ошибка — попробуйте ещё раз через минуту") from None
 
