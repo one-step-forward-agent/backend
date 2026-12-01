@@ -118,3 +118,144 @@ async def test_popular_patterns_and_individual_filters(client, actors):
     reply = await client.get(ANALYTICS, headers=admin,
                              params={**params, "mode": "cohorts", "user_id": actor_id})
     assert reply.json()["patterns"] == []
+
+
+async def test_common_windows_dedupe_journeys_and_never_stitch_missing_visits(client, actors):
+    (_, admin), (_, first_user), (_, second_user) = actors
+    entered = datetime.now(timezone.utc) - timedelta(minutes=5)
+    campaign = uuid4().hex
+    start, login = ("Start", "/"), ("LoginPage", "/login")
+    today, calendar, tasks = ("TodayPage", "/app"), ("CalendarPage", "/app/calendar"), ("TasksPage", "/app/tasks")
+    sequences = [
+        (first_user, [start, login, today, tasks, start, login, today]),
+        (second_user, [start, login, today, calendar]),
+        ({}, [start, None, login, today]),
+        ({}, [start]),
+    ]
+    for offset, (headers, pages) in enumerate(sequences):
+        journey = uuid4()
+        for index, page in enumerate(pages):
+            if page is None:
+                continue
+            result = await client.post(INGEST, headers=headers, json=snapshot(
+                journey, entered + timedelta(seconds=offset * 20 + index), index, *page,
+                utm={"utm_campaign": campaign, "utm_source": "test"},
+                active_ms=1_000 + index * 100,
+                transition_action="go.login" if page == start else None,
+            ))
+            assert result.status_code == 204, result.text
+    params = filters(entered.date(), utm_campaign=campaign, mode="cohorts", cohort="utm_source")
+    response = await client.get(ANALYTICS, headers=admin, params=params)
+    assert response.status_code == 200, response.text
+    assert response.json()["pattern_mode"] == "exact" and response.json()["patterns"] == []
+
+    def signature(pattern):
+        return tuple(visit["page"] for visit in pattern["visits"])
+
+    response = await client.get(ANALYTICS, headers=admin, params={**params, "pattern_mode": "transition"})
+    assert response.status_code == 200, response.text
+    assert response.json()["pattern_mode"] == "transition"
+    patterns = {signature(pattern): pattern for pattern in response.json()["patterns"]}
+    assert set(patterns) == {("Start", "LoginPage"), ("LoginPage", "TodayPage")}
+    entry = patterns["Start", "LoginPage"]
+    assert entry["count"] == entry["linked_users"] == entry["users"] == 2
+    assert entry["guest_journeys"] == 0 and entry["cohort_journeys"] == 4 and entry["share"] == 0.5
+    assert entry["visits"][0]["active_ms"] == 1_000
+    assert entry["visits"][0]["transition_actions"] == [{"action": "go.login", "count": 2}]
+    assert patterns["LoginPage", "TodayPage"]["guest_journeys"] == 1
+
+    response = await client.get(ANALYTICS, headers=admin, params={**params, "pattern_mode": "fragment"})
+    assert response.status_code == 200, response.text
+    fragment, = response.json()["patterns"]
+    assert signature(fragment) == ("Start", "LoginPage", "TodayPage")
+    assert fragment["count"] == 2 and fragment["guest_journeys"] == 0
+
+    # Repetition across different journeys of one account does not make a popular path.
+    solo_campaign = uuid4().hex
+    for _ in range(2):
+        journey = uuid4()
+        for index, page in enumerate([start, login, today]):
+            result = await client.post(INGEST, headers=first_user, json=snapshot(
+                journey, entered + timedelta(seconds=index), index, *page,
+                utm={"utm_campaign": solo_campaign},
+            ))
+            assert result.status_code == 204, result.text
+    response = await client.get(ANALYTICS, headers=admin, params={
+        **params, "pattern_mode": "transition", "utm_campaign": solo_campaign,
+    })
+    assert response.status_code == 200 and not response.json()["patterns"]
+
+
+async def test_coverage_explains_guest_date_and_utm_separately_and_ignores_limit(client, actors):
+    (_, admin), (actor_id, actor), (empty_id, _) = actors
+    now = datetime.now(timezone.utc)
+    entered = now - timedelta(minutes=2)
+    yesterday = entered - timedelta(days=1)
+    campaign = uuid4().hex
+    samples = [(actor, entered), (actor, entered + timedelta(seconds=1)), (actor, yesterday), ({}, entered)]
+    for headers, moment in samples:
+        response = await client.post(INGEST, headers=headers, json=snapshot(
+            uuid4(), moment, 0, "Start", "/", utm={"utm_campaign": campaign},
+        ))
+        assert response.status_code == 204, response.text
+
+    params = filters(entered.date(), utm_campaign=campaign, limit=1)
+    response = await client.get(ANALYTICS, headers=admin, params=params)
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert len(report["journeys"]) == 1
+    stats = report["coverage"]
+    assert stats["matched_journeys"] == 3
+    assert stats["matched_linked_journeys"] == 2 and stats["matched_guest_journeys"] == 1
+    assert stats["matched_linked_users"] == 1 and stats["period_journeys"] >= 3
+    assert stats["user_exists"] is None
+    assert datetime.fromisoformat(stats["first_recorded_at"]) <= yesterday
+
+    response = await client.get(ANALYTICS, headers=admin, params={
+        **params, "user_id": actor_id, "utm_campaign": "no-such-campaign",
+    })
+    assert response.status_code == 200, response.text
+    coverage = response.json()["coverage"]
+    assert not response.json()["journeys"]
+    assert coverage["user_exists"] is True and coverage["user_total_journeys"] == 3
+    assert coverage["user_period_journeys"] == 2 and coverage["matched_journeys"] == 0
+    assert coverage["period_journeys"] == stats["period_journeys"]
+
+    response = await client.get(ANALYTICS, headers=admin, params=filters(now.date() + timedelta(days=1), user_id=actor_id))
+    coverage = response.json()["coverage"]
+    assert coverage["user_total_journeys"] == 3 and coverage["user_period_journeys"] == 0
+
+    for wanted, expected in [(empty_id, True), (2_147_483_647, False)]:
+        response = await client.get(ANALYTICS, headers=admin, params={**params, "user_id": wanted})
+        coverage = response.json()["coverage"]
+        assert coverage["user_exists"] is expected
+        assert coverage["user_total_journeys"] == 0 and coverage["matched_journeys"] == 0
+
+
+async def test_real_registration_cookie_claims_same_tab_landing_and_app_path(client, actors):
+    (_, admin), *_ = actors
+    entered = datetime.now(timezone.utc) - timedelta(minutes=1)
+    journey = uuid4()
+    campaign = uuid4().hex
+    landing = snapshot(journey, entered, 0, "Start", "/", utm={"utm_campaign": campaign})
+    assert (await client.post(INGEST, json=landing)).status_code == 204
+    registration = await client.post("/auth/register", json={
+        "email": f"journey-cookie-{uuid4().hex}@example.test",
+        "password": "portable-test-password-91",
+        "timezone": "Europe/Moscow",
+    })
+    assert registration.status_code == 201, registration.text
+    # Same-origin browser transport reads the actual HttpOnly cookie without a bearer header.
+    who = await client.get("/api/me")
+    assert who.status_code == 200, who.text
+    actor_id = who.json()["id"]
+    app = snapshot(journey, entered + timedelta(seconds=1), 1, "TodayPage", "/app", expect_authenticated=True)
+    assert (await client.post(INGEST, json=app)).status_code == 204
+    # An opener-cloned tab sharing the browser's session remains a conflict if it reuses an index.
+    assert (await client.post(INGEST, json={**app, "page": "TasksPage", "route": "/app/tasks"})).status_code == 409
+    response = await client.get(ANALYTICS, headers=admin, params=filters(
+        entered.date(), user_id=actor_id, utm_campaign=campaign,
+    ))
+    assert response.status_code == 200, response.text
+    row, = response.json()["journeys"]
+    assert row["user_id"] == actor_id and [page["page"] for page in row["visits"]] == ["Start", "TodayPage"]

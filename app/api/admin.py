@@ -30,7 +30,8 @@ from app.core.dataenc import ENCRYPTED_COLUMNS, EncryptedJSON
 from app.models.models import AdminNote, Notification, ResearchAnswer, ResearchQuestion, User
 from app.services import reminders
 from app.services import admin_analytics, journeys
-from app.journey_schemas import CohortKey, JourneyAnalytics, JourneySort, UtmValue
+from app.services.journey_similarity import SimilarityRangeTooLarge
+from app.journey_schemas import CohortKey, JourneyAnalytics, JourneySort, PatternMode, UtmValue
 from app.analytics_schemas import AnalyticsResponse
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -214,10 +215,12 @@ class JourneyFilters(BaseModel):
     end_date: date
     timezone: str = Field(default="Europe/Berlin", max_length=80)
     user_id: int | None = Field(default=None, gt=0, le=2_147_483_647)
-    mode: Literal["individual", "cohorts"] = "individual"
+    mode: Literal["individual", "cohorts", "all"] = "individual"
     sort: JourneySort = "recent"
     limit: int = Field(default=20, ge=1, le=100)
     cohort: CohortKey = "all"
+    pattern_mode: PatternMode = "exact"
+    cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     utm_source: UtmValue | None = None
     utm_medium: UtmValue | None = None
     utm_campaign: UtmValue | None = None
@@ -245,8 +248,15 @@ async def read_journey_analytics(
     try:
         return await journeys.read_journeys(
             session, lower, upper, filters.user_id, utm, filters.sort, filters.limit,
-            filters.cohort if filters.mode == "cohorts" else None, pseudonym,
+            filters.cohort if filters.mode == "cohorts" else None, pseudonym, filters.pattern_mode,
+            list_all=filters.mode == "all", cursor=filters.cursor,
         )
+    except journeys.JourneyCursorInvalid:
+        raise HTTPException(422, said(request, "Страница устарела. Начните просмотр с первой страницы."),
+                            headers=no_store) from None
+    except SimilarityRangeTooLarge:
+        raise HTTPException(422, said(request, "Сократите период или уточните фильтры для сравнения похожих путей."),
+                            headers=no_store) from None
     except journeys.JourneyRangeTooLarge:
         raise HTTPException(422, said(request, "Сократите период или уточните фильтры для сравнения когорт."),
                             headers=no_store) from None

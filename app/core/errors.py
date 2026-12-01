@@ -41,6 +41,8 @@ ENGLISH = {
     "Пароль должен быть не короче 8 символов.": "The password must be at least 8 characters.",
     "Проверьте email.": "Please check the email.",
     "Сократите период или уточните фильтры для сравнения когорт.": "Narrow the date range or filters to compare cohorts.",
+    "Сократите период или уточните фильтры для сравнения похожих путей.": "Narrow the date range or filters to compare similar journeys.",
+    "Страница устарела. Начните просмотр с первой страницы.": "This page is no longer available. Start again from the first page.",
     "Проверьте часовой пояс и период (не более 731 дня)": "Check the timezone and date range (up to 731 days).",
 }
 CALLBACK_PATH = re.compile(r"^/auth/[a-z]+/callback$")
