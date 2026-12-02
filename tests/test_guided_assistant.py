@@ -78,8 +78,10 @@ async def test_deadline_collects_required_values_with_profile_timezone(client):
 async def test_dated_workout_plan_is_confirmable_and_refinable(client):
     headers = await account(client)
     question = await say(client, headers, "Составить план тренировок")
-    assert "сколько раз" in question["text"]
-    plan = await say(client, headers, "Бег дважды в неделю")
+    assert "Какой вид тренировок" in question["text"] and question["replies"] == []
+    frequency = await say(client, headers, "Бег")
+    assert "Сколько раз" in frequency["text"] and frequency["replies"] == list("1234567")
+    plan = await say(client, headers, "2")
     assert plan["goal_plan"] is True
     assert len(plan["events"]) == 2
     assert all("бег" in step["explanation"].lower() for step in plan["events"])
@@ -90,7 +92,7 @@ async def test_dated_workout_plan_is_confirmable_and_refinable(client):
     assert saved["kind"] == "created" and saved["goal_plan"] is True
     event_id = saved["events"][0]["id"]
     refined = await say(client, headers, f"/step {event_id}")
-    assert "лёгкий бег" in refined["text"] and "3." in refined["text"]
+    assert refined["text"] == "" and "лёгкий бег" in refined["step_support"]["text"]
     other = await account(client)
     denied = await say(client, other, f"/step {event_id}")
     assert "Не удалось найти" in denied["text"]

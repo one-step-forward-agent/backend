@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.core.lang import tr
 from app.models.models import ConversationMessage, Event, ProactivityDelivery
 from app.services import dates, goal_planning, tasks
+from app.services.planning_input import date_input
 
 WELCOME_CHOICES = (
     ("Подключить календарь", "Connect a calendar"),
@@ -55,12 +56,12 @@ DEADLINE_DATE_QUESTION = (
     "Which day is it due? Include a time if it matters.",
 )
 WORK_QUESTION = (
-    "Какой рабочий результат нужно получить и к какому сроку? Например, отправить клиенту смету к пятнице.",
-    "What do you need to deliver, and by when? For example, send a quote to a client by Friday.",
+    "Какой рабочий результат нужно получить?",
+    "What work outcome do you need?",
 )
 WORKOUT_QUESTION = (
-    "Какой вид тренировок или цель и сколько раз в неделю удобно заниматься? Например, бег дважды в неделю.",
-    "What kind of workout or goal, and how many sessions per week? For example, running twice a week.",
+    "Какой вид тренировок хотите запланировать?",
+    "What kind of workout would you like to plan?",
 )
 WORKOUT_FREQUENCY = re.compile(
     r"\b(?:(?P<count>[1-7]|один|два|две|три|четыре|пять|шесть|семь|once|twice|one|two|three|four|five|six|seven)"
@@ -75,9 +76,10 @@ FREQUENCIES = {
 }
 
 
-def _ask(kind: str, question: tuple[str, str], *, state: dict | None = None, replies=()) -> dict:
-    return {"kind": "answer", "text": tr(*question), "replies": list(replies), "trusted_quick_replies": True,
-            "guided_prompt": {"kind": kind, **(state or {})}}
+def _ask(kind: str, question: tuple[str, str], *, state: dict | None = None, replies=(), calendar_field=None) -> dict:
+    labels = list(replies)
+    return {"kind": "answer", "text": tr(*question), "replies": labels, "trusted_quick_replies": bool(labels),
+            "guided_prompt": {"kind": kind, **(state or {})}, **(calendar_field or {})}
 
 
 def _form(text: tuple[str, str], data: dict, channel: str, path: str) -> dict:
@@ -137,11 +139,12 @@ def _deadline(text: str, now: datetime, state: dict, channel: str) -> dict:
         day < now.date().isoformat() or day == now.date().isoformat() and clock and clock <= now.strftime("%H:%M")
     )):
         next_state.update(date=None, time=None)
-        return _ask("deadline", ("Укажите одну ближайшую дату, которая ещё не прошла.", "Please give one upcoming date."), state=next_state)
+        return _ask("deadline", ("Укажите одну ближайшую дату, которая ещё не прошла.", "Please give one upcoming date."),
+                    state=next_state, calendar_field=date_input(now.date()) if title else None)
     if not title:
         return _ask("deadline", ("Что именно нужно закончить?", "What exactly do you need to finish?"), state=next_state)
     if not day:
-        return _ask("deadline", DEADLINE_DATE_QUESTION, state=next_state)
+        return _ask("deadline", DEADLINE_DATE_QUESTION, state=next_state, calendar_field=date_input(now.date()))
     text = ("Проверьте название и срок в форме ниже, затем сохраните задачу.",
             "Review the title and due date in the form below, then save the task.")
     if channel == "telegram":
@@ -152,22 +155,24 @@ def _deadline(text: str, now: datetime, state: dict, channel: str) -> dict:
 
 async def _work(session, user, text: str, now: datetime, state: dict) -> dict:
     parsed = _when(text, now)
-    result = state.get("result") or _subject(text, parsed.spans)
-    if dates.invalid_explicit_date(text, now.date()) or parsed.end_date:
-        return _ask("work", ("К какому одному дню нужен результат?", "What single day is the work due?"), state={"result": state.get("result")})
+    invalid_date = dates.invalid_explicit_date(text, now.date()) or parsed.end_date is not None
+    contents = text[:due.start()] if invalid_date and (due := WELCOME_DUE.search(text)) else text
+    result = state.get("result") or _subject(contents, [] if invalid_date else parsed.spans)
     deadline = parsed.date or (datetime.fromisoformat(state["date"]).date() if state.get("date") else None)
+    if invalid_date or (deadline and not now.date() <= deadline <= now.date() + timedelta(days=365)):
+        deadline = None
     clock = parsed.time or (time.fromisoformat(state["time"]) if state.get("time") else None)
-    if not result or not deadline:
-        question = WORK_QUESTION
-        if result:
-            question = ("К какому дню нужен рабочий результат?", "What day is the work due?")
-        elif deadline:
-            question = ("Какой рабочий результат нужен к этому сроку?", "What do you need to deliver by then?")
-        return _ask("work", question, state={"result": result, "date": deadline.isoformat() if deadline else None,
-                                            "time": clock.isoformat() if clock else None})
+    if not result:
+        return _ask("work", WORK_QUESTION, state={"date": deadline.isoformat() if deadline else None,
+                                                  "time": clock.isoformat() if clock else None})
+    calendar_field = date_input(now.date(), now.date() + timedelta(days=365))
+    if not deadline:
+        return _ask("work", ("К какому дню нужен рабочий результат?", "What day is the work due?"),
+                    state={"result": result, "time": clock.isoformat() if clock else None}, calendar_field=calendar_field)
     plan = await goal_planning.guided_plan(session, user, result, now, deadline=deadline, clock=clock)
     return plan or _ask("work", ("До этого срока мало свободного времени. К какой другой дате можно подготовить результат?",
-                                "There is little free time before that deadline. What other due date would work?"), state={"result": result})
+                                "There is little free time before that deadline. What other due date would work?"), state={"result": result},
+                        calendar_field=calendar_field)
 
 
 async def _workout(session, user, text: str, now: datetime, state: dict) -> dict:
@@ -188,24 +193,26 @@ async def _workout(session, user, text: str, now: datetime, state: dict) -> dict
         question = WORKOUT_QUESTION
         if focus:
             question = ("Сколько раз в неделю удобно тренироваться?", "How many workouts per week work for you?")
-        elif count:
-            question = ("Какой вид тренировок или какая у вас цель?", "What kind of workout or goal do you have?")
         return _ask("workout", question, state={"focus": focus, "count": count, "date": start.isoformat() if start else None,
-                                               "time": clock.isoformat() if clock else None})
+                                               "time": clock.isoformat() if clock else None},
+                    replies=[str(value) for value in range(1, 8)] if focus else [])
     plan = await goal_planning.guided_plan(session, user, focus, now, sessions=count, start=start, clock=clock)
-    return plan or _ask("workout", ("На какую дату или время перенести начало тренировок?", "What other start date or time works for the workouts?"),
-                        state={"focus": focus, "count": count})
+    return plan or _ask("workout", ("С какой даты начать тренировки?", "When should the workouts start?"),
+                        state={"focus": focus, "count": count, "time": clock.isoformat() if clock else None},
+                        calendar_field=date_input(now.date()))
 
 
 async def _refine(session, user, event_id: int) -> dict:
     event = await session.scalar(select(Event).where(Event.id == event_id, Event.user_id == user.id)) if event_id <= 2_147_483_647 else None
     if not event:
         return {"kind": "answer", "text": tr("Не удалось найти эту задачу в вашем календаре.", "I could not find this task in your calendar."), "replies": []}
-    detail = next(iter((event.description or "").splitlines()), "")[:500]
-    steps = goal_planning.refinement(event.title, bool(event.deadline_at))
-    if detail:
-        steps = [detail, *steps[1:]]
-    return {"kind": "answer", "text": "\n".join(f"{index}. {step}" for index, step in enumerate(steps, 1)), "replies": []}
+    from app.services import goal_step_metadata
+
+    notes = await goal_step_metadata.for_events(session, [event.id])
+    saved = goal_step_metadata.decode(notes.get(event.id), event.title)
+    support = goal_step_metadata.fields(event.title, event.location, saved.get("context"), saved.get("guidance"))
+    text = "" if support.get("step_support") else tr("К этому шагу нет дополнительных материалов.", "There is no additional material for this step.")
+    return {"kind": "answer", "text": text, "replies": [], **support}
 
 
 async def _welcome_deadline(session, user, text: str, now: datetime) -> bool:

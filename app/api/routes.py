@@ -255,12 +255,21 @@ async def create_event(payload: EventCreate, user: User = Depends(get_current_us
 
 
 async def _read_events(session: AsyncSession, user: User, events: list[Event]) -> list[EventRead]:
+    from app.services import goal_step_metadata
+
     origins = await tasks.assigned_origins(session, user, events)
     execution = await tasks.team_execution(session, user, events)
-    return [EventRead.model_validate(event).model_copy(update={
-        "assignment": AssignmentOrigin(**origins[event.id]) if event.id in origins else None,
-        "team_task": TeamTaskExecution(**execution[event.id]) if event.id in execution else None,
-    }) for event in events]
+    notes = await goal_step_metadata.for_events(session, [event.id for event in events])
+    results = []
+    for event in events:
+        saved = goal_step_metadata.decode(notes.get(event.id), event.title)
+        results.append(EventRead.model_validate(event).model_copy(update={
+            "assignment": AssignmentOrigin(**origins[event.id]) if event.id in origins else None,
+            "team_task": TeamTaskExecution(**execution[event.id]) if event.id in execution else None,
+            "description": goal_step_metadata.legacy_comment(event.description) if event.source == "assistant" else event.description,
+            **goal_step_metadata.fields(event.title, event.location, saved.get("context"), saved.get("guidance")),
+        }))
+    return results
 
 
 @router.get("/events", response_model=list[EventRead])

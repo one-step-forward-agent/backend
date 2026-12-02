@@ -227,6 +227,9 @@ async def create_tasks(
     push_google: copy them to a connected Google Calendar (the assistant passes its draft's choice)."""
     tz = local_tz(user)
     calendar = await default_calendar(session, user, str(tz))
+    from app.models.models import EventMetadata
+    from app.services import goal_step_metadata
+
     now = datetime.now(tz)
     groups: list[list[Event]] = []
     for item in items:
@@ -274,6 +277,8 @@ async def create_tasks(
             for event in group:
                 event.sync_status = "skipped"
         session.add_all(group)
+        if notes := goal_step_metadata.encode(item):
+            session.add_all(EventMetadata(event=event, notes=notes) for event in group)
         groups.append(group)
     if not groups:
         return [], []

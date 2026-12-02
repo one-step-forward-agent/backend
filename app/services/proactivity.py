@@ -149,17 +149,19 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboar
     en = user.language == "en"
     planning = PLANNING_REPLY.fullmatch(text)
     state = await goal_planning.pending(session, user)
-    explicit = goal_planning.EXPLICIT.match(text) or (not state and goal_planning.GOAL_INTENT.search(text)) or (goal_planning.TRAVEL.search(text) and goal_planning.TRAVEL_REQUEST.search(text) and not state)
+    explicit = goal_planning.EXPLICIT.match(text) or (not state and goal_planning.GOAL_INTENT.search(text)) or (goal_planning.travel_request(text) and not state)
     is_other_action = chat.command(text) or guided_assistant.UNRELATED_START.match(text) or chat.is_delete_request(text) or chat.is_complete_request(text) or chat.is_change_request(text)
     if planning or explicit or (state or onboarding_planning) and not is_other_action:
         details = (planning[1] if planning else text).strip()
         if planning_declined(details) or goal_planning.DECLINE.fullmatch(details):
             return {"kind": "answer", "text": "Okay, we can plan later." if en else "Хорошо, спланируем позже."}
-        if not details or re.fullmatch(r"(?:да(?:,? давай спланируем вместе)?|ага|давай|хочу|yes(?:,? let[’']s plan together)?|sure|okay|ok)[.!]?", details, re.I):
+        if not (state and state.get("travel")) and (not details or re.fullmatch(r"(?:да(?:,? давай спланируем вместе)?|ага|давай|хочу|yes(?:,? let[’']s plan together)?|sure|okay|ok)[.!]?", details, re.I)):
             return {"kind": "answer", "text": planning_question(en), "onboarding_planning": True,
                     **({"goal_clarification": state} if state else {})}
         if state and not planning and not explicit:
-            return await goal_planning.plan(session, user, state["goal"], [*state.get("answers", [])[-4:], details[:2000]], field=state.get("field"))
+            limit = 12 if state.get("travel") else 4
+            return await goal_planning.plan(session, user, state["goal"], [*state.get("answers", [])[-limit:], details[:2000]],
+                                            field=state.get("field"), travel=state.get("travel"))
         return await goal_planning.plan(session, user, details, two_day=bool(planning and re.match(r"^(?:план|plan)", text, re.I) and not onboarding_planning))
     scheduled_conversation = re.search(
         r"\b(?:созвон|встреч\w*|интервью|собеседован\w*|переговор\w*|call|meeting|interview)\b",

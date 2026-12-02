@@ -276,6 +276,8 @@ class EventRead(EventCreate):
     completed_at: datetime | None = None
     assignment: AssignmentOrigin | None = None
     team_task: TeamTaskExecution | None = None
+    support_context: dict[str, str] | None = None
+    step_support: dict | None = None
 
     @computed_field
     @property

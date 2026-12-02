@@ -348,6 +348,20 @@ async def history(session: AsyncSession, user: User, limit: int = HISTORY_LIMIT)
         {"id": row.id, "role": row.role, "text": row.content, "reply": row.reply, "rating": row.rating, "created_at": row.created_at.isoformat()}
         for row in reversed(rows) if row.hidden_at is None
     ]
+    from app.services import goal_step_metadata
+
+    for item in items:
+        reply = item.get("reply")
+        if reply and reply.get("goal_plan") and reply.get("events"):
+            item["reply"] = {**reply, "events": [
+                event if event.get("step_support") else {
+                    **event,
+                    **({key: goal_step_metadata.legacy_comment(event.get(key)) for key in ("explanation", "benefit", "description")}
+                       if "goal_step_id" in event and "support_context" not in event else {}),
+                    **goal_step_metadata.fields(event["title"], event.get("location"), event.get("support_context")),
+                }
+                for event in reply["events"]
+            ]}
     # A friend's task answered in Telegram shows answered here too
     items = await send_drafts.refresh(session, user, items)
     return await teams.refresh(session, user, await friends.refresh(session, user, items))
@@ -1245,8 +1259,17 @@ def item_view(item: dict, index: int, tz: ZoneInfo) -> dict:
         tz,
         date.fromisoformat(item["end_date"]) if item.get("end_date") else None,
     )
+    support = {}
+    if "goal_step_id" in item:
+        from app.services import goal_step_metadata
+
+        support = goal_step_metadata.fields(item["title"], item.get("location"), item.get("support_context"),
+                                            item.get("explanation") if "support_context" in item else None)
+        if "support_context" not in item:
+            support.update({key: goal_step_metadata.legacy_comment(item.get(key)) for key in ("explanation", "benefit", "description")})
     return {
         **item,
+        **support,
         "index": index,
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -1483,6 +1506,22 @@ def looks_like_new_request(text: str, field: str | None) -> bool:
     return len(text.split()) > 6 or bool(ADD_REQUEST.match(text))
 
 
+def _refresh_step_context(item: dict, original: dict) -> None:
+    if "goal_step_id" not in original:
+        return
+    item["goal_step_id"] = original["goal_step_id"]
+    if item["title"] != original["title"]:
+        for key in ("explanation", "benefit", "support_context", "step_support"):
+            item.pop(key, None)
+        if item.get("description") == original.get("description"):
+            item["description"] = None
+        context = original.get("support_context") or {}
+        if item.get("location") == context.get("location"):
+            item["location"] = None
+    elif item.get("location") == original.get("location"):
+        item.update({key: original[key] for key in ("explanation", "benefit", "support_context") if key in original})
+
+
 async def apply_edit_text(session: AsyncSession, user: User, draft: AssistantDraft, text: str, tz: ZoneInfo) -> dict | None:
     """The new value of the field the draft waits for, or None when the message is something else."""
     awaiting = draft.awaiting or {}
@@ -1511,6 +1550,7 @@ async def apply_edit_text(session: AsyncSession, user: User, draft: AssistantDra
     item, error = edit_item(source, field, text, datetime.now(tz))
     if error:
         return {"kind": "edit_error", "text": error, "draft_id": draft.id, "awaiting": awaiting}
+    _refresh_step_context(item, source)
     items = list(draft.items)
     items[index] = item
     draft.items = items
@@ -1569,7 +1609,7 @@ async def replace_items(session: AsyncSession, user: User, draft_id: int, items:
             step_id = draft.items[raw["index"]].get("goal_step_id")
         if type(step_id) is int and step_id in steps:
             original = steps.pop(step_id)
-            item.update({key: original[key] for key in ("goal_step_id", "explanation", "benefit")})
+            _refresh_step_context(item, original)
         cleaned.append(item)
     if not cleaned:
         raise ValueError(tr("Нужна хотя бы одна задача с названием и датой", "At least one task with a title and a date is needed"))
@@ -1750,11 +1790,19 @@ async def confirm_draft(session: AsyncSession, user: User, draft_id: int, scope:
             select(Event.series_id, func.count()).where(Event.series_id.in_([event.series_id for event in firsts if event.series_id])).group_by(Event.series_id)
         )
         counts = dict(rows.all())
+    goal_plan = any("goal_step_id" in item for item in items)
+    event_rows = [event_view(event, tz, repeats=max(0, counts.get(event.series_id, 1) - 1)) for event in firsts]
+    if goal_plan:
+        from app.services import goal_step_metadata
+
+        notes = await goal_step_metadata.for_events(session, [event.id for event in firsts])
+        for row in event_rows:
+            saved = goal_step_metadata.decode(notes.get(row["id"]), row["title"])
+            row.update(goal_step_metadata.fields(row["title"], row.get("location"), saved.get("context"), saved.get("guidance")))
     reply = {
         "kind": "updated" if changed and not firsts else "created",
-        **({"goal_plan": True} if any("goal_step_id" in item for item in items) else {}),
-        "events": [event_view(event, tz, repeats=max(0, counts.get(event.series_id, 1) - 1)) for event in firsts]
-        + [event_view(event, tz) for event in changed],
+        **({"goal_plan": True} if goal_plan else {}),
+        "events": event_rows + [event_view(event, tz) for event in changed],
         "event_ids": ids,
         "answer": None,
         "note": exported,
