@@ -42,8 +42,11 @@ def encode(item: dict) -> str | None:
         return None
     context = _context(item.get("support_context"))
     guidance = legacy_comment(item.get("explanation"))
-    if context or guidance:
-        return _PREFIX + json.dumps({"title": item["title"], "context": context, "guidance": guidance}, ensure_ascii=False)
+    if context or guidance or item.get("itinerary_detail"):
+        payload = {"title": item["title"], "context": context, "guidance": guidance}
+        if item.get("itinerary_detail"):
+            payload["itinerary_detail"] = item["itinerary_detail"]
+        return _PREFIX + json.dumps(payload, ensure_ascii=False)
     return None
 
 
@@ -77,3 +80,9 @@ def fields(title: str, location: str | None, context: object = None, guidance: s
     if support is None and guidance:
         support = {"text": guidance, "links": []}
     return {**({"support_context": data} if data else {}), **({"step_support": support} if support else {})}
+
+
+def itinerary_for(saved, start, end, all_day=False):
+    from app.services.travel_itinerary import render_stops
+
+    return render_stops(saved.get("itinerary_detail"), start, end, all_day)

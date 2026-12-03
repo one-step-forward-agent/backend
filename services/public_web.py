@@ -7,7 +7,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from playwright.async_api import Error as BrowserError, Route, async_playwright
 
 
-_LOOKUPS = asyncio.Semaphore(2)
+BROWSER_LOOKUPS = asyncio.Semaphore(2)
 _ANNOTATION = re.compile(r"\([^()]{0,180}\)|\[[^\]]{0,30}\]")
 _SENTENCE = re.compile(r"(?:^|[.!?]\s+)([^.!?\n]{20,260}[.!?])(?:\s|$)")
 
@@ -34,7 +34,7 @@ async def public_reference(topic: str, en: bool) -> dict[str, str] | None:
             await route.abort()
 
     try:
-        async with asyncio.timeout(12), _LOOKUPS, async_playwright() as playwright:
+        async with asyncio.timeout(12), BROWSER_LOOKUPS, async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
                 context = await browser.new_context(java_script_enabled=False, service_workers="block")

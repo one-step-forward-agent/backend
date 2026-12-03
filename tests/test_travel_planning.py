@@ -1,4 +1,5 @@
 """Calendar intake and legacy conversation recovery for guided planning."""
+import calendar
 import os
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -42,7 +43,7 @@ async def test_trip_collects_month_start_then_end_and_persists_after_reload(clie
     year = future_january()
     today = datetime.now(LOCAL_TZ).date()
     first = await say(client, headers, "Спланируй отпуск в Санкт-Петербург на 5 дней")
-    assert first["planning_input"] == {"kind": "month", "min": today.isoformat()[:7]}
+    assert first["planning_input"] == {"kind": "month", "min": today.isoformat()[:7], "purpose": "travel_month"}
     assert len(first["replies"]) == 12 and first["replies"][0] == today.isoformat()[:7]
     assert first["trusted_quick_replies"] is True
     assert "море" not in first["text"] and "город" not in first["text"]
@@ -57,10 +58,10 @@ async def test_trip_collects_month_start_then_end_and_persists_after_reload(clie
 
     third = await say(client, headers, "5")
     assert third["planning_input"] == {
-        "kind": "date", "min": f"{year}-01-05", "max": f"{year}-02-13", "value": f"{year}-01-09",
+        "kind": "date", "purpose": "travel_end", "min": f"{year}-01-05", "max": f"{year}-01-31",
     }
-    assert len(third["replies"]) == 40 and third["replies"][0] == f"{year}-01-05"
-    assert third["replies"][-1] == f"{year}-02-13"
+    assert len(third["replies"]) == 27 and third["replies"][0] == f"{year}-01-05"
+    assert third["replies"][-1] == f"{year}-01-31"
     bad = await say(client, headers, f"{year}-01-04")
     assert bad["planning_input"] == third["planning_input"]
     assert_trip(await say(client, headers, f"{year}-01-09"), year)
@@ -159,10 +160,70 @@ async def test_telegram_can_use_last_bounded_date_choice_once(client, user):
         "text": f"Спланируй поездку в Санкт-Петербург с {start.isoformat()}",
     })
     state = prompt.json()
-    assert prompt.status_code == 200 and len(state["replies"]) == 40
-    selected = {"message_id": state["message_id"], "index": 39}
+    last = start.replace(day=calendar.monthrange(start.year, start.month)[1])
+    assert prompt.status_code == 200 and len(state["replies"]) == (last - start).days + 1
+    selected = {"message_id": state["message_id"], "index": len(state["replies"]) - 1}
     response = await client.post(path + "/quick-reply", headers=BOT_HEADERS, json=selected)
     plan = response.json()
     assert response.status_code == 200 and plan["kind"] == "proposal", response.text
-    assert (start + timedelta(days=39)).isoformat() in {item["date"] for item in plan["events"]}
+    assert last.isoformat() in {item["date"] for item in plan["events"]}
     assert (await client.post(path + "/quick-reply", headers=BOT_HEADERS, json=selected)).status_code == 409
+
+
+async def test_pasted_january_chat_keeps_destination_and_accepts_daytime(client):
+    headers = await account(client)
+    year = future_january()
+    first = await say(client, headers, "запланируй отпуск в санкт петербург")
+    assert first["planning_input"]["purpose"] == "travel_month"
+    start = await say(client, headers, "На 5 дней в январе")
+    assert start["planning_input"]["purpose"] == "travel_start"
+    retry = await say(client, headers, "Другие даты")
+    assert retry["planning_input"] == start["planning_input"]
+    assert "value" not in retry["planning_input"]
+    proposal = await say(client, headers, "10-11")
+    assert proposal["travel_options"]["destination"] == "Санкт-Петербург"
+    assert {row["date"] for row in proposal["events"]} == {f"{year}-01-10", f"{year}-01-11"}
+    repeated = await say(client, headers, "10–11 января")
+    assert repeated["draft_id"] == proposal["draft_id"]
+    daytime = await say(client, headers, "Днём")
+    assert daytime["draft_id"] == proposal["draft_id"]
+    assert all("12:00" <= row["time"] < row["end_time"] <= "18:00" for row in daytime["events"])
+    assert not (await client.get("/api/events", headers=headers)).json()
+    await client.post(f"/api/assistant/drafts/{proposal['draft_id']}/confirm", headers=headers)
+    history = (await client.get("/api/assistant/history", headers=headers)).json()
+    assert sum(bool((message["reply"] or {}).get("travel_options")) for message in history) == 1
+
+
+async def test_travel_options_persist_on_edit_and_confirmation(client):
+    headers = await account(client)
+    year = future_january()
+    proposal = await say(client, headers, f"Спланируй отпуск в Санкт-Петербурге 5–9 января {year}, без перелётов")
+    options = proposal["travel_options"]
+    assert options["origin"] is None and options["nights"] == 4 and options["flights"] == "none"
+    assert [option["id"] for option in options["tiers"]] == ["economy", "standard", "premium"]
+    assert all("вылет" not in event["title"].lower() for event in proposal["events"])
+    draft = f"/api/assistant/drafts/{proposal['draft_id']}"
+    selection = {"tier": "premium", "accommodation": "apartment", "flights": "none"}
+    other = await account(client)
+    assert (await client.put(draft + "/travel-options", json=selection, headers=other)).status_code == 404
+    assert (await client.put(draft + "/travel-options", json=selection | {"flights": "private"}, headers=headers)).status_code == 422
+    result = await client.put(draft + "/travel-options", json=selection, headers=headers)
+    assert result.status_code == 200 and result.json()["travel_options"] == options | selection
+    assert (await client.put(draft, headers=headers, json={"items": proposal["events"]})).json()["travel_options"] == options | selection
+    assert (await client.get("/api/assistant/history", headers=headers)).json()[-1]["reply"]["travel_options"] == options | selection
+    confirmed = await client.post(draft + "/confirm", headers=headers)
+    assert confirmed.json()["travel_options"] == options | selection
+    events = (await client.get("/api/events", headers=headers)).json()
+    assert len(events) == len(proposal["events"])
+    assert any("апартаменты" in (item.get("description") or "") for item in events)
+
+
+async def test_single_day_trip_and_explicit_cross_month_range(client):
+    headers = await account(client, "en")
+    year = future_january()
+    day = await say(client, headers, f"Plan a trip to Paris from January 5 to January 5 {year}")
+    assert day["travel_options"]["accommodation"] == "none"
+    assert day["travel_options"]["nights"] == 0
+    trip = await say(client, headers, f"Plan a trip from Moscow to Paris from January 31 to February 2 {year} by train")
+    assert trip["travel_options"]["origin"] == "Moscow"
+    assert trip["travel_options"]["flights"] == "none" and trip["travel_options"]["nights"] == 2

@@ -66,6 +66,9 @@ def _day(text: str, now: datetime, anchor: date | None) -> date | None:
 
 
 def _days(text: str, now: datetime, anchor: date | None) -> tuple[date | None, date | None]:
+    if anchor and (short := re.fullmatch(r"(?:с\s+)?(\d{1,2})\s*(?:[-–—]|по|до|to)\s*(\d{1,2})", text, re.I)):
+        return (_calendar_date(anchor.year, anchor.month, int(short[1])),
+                _calendar_date(anchor.year, anchor.month, int(short[2])))
     if match := TRIP_RANGE.search(text):
         month = _month_number(match[3])
         year = (int(match[4]) if match[4] else anchor.year if anchor and anchor.month == month
@@ -85,21 +88,11 @@ def _days(text: str, now: datetime, anchor: date | None) -> tuple[date | None, d
     return (None, found) if END_ONLY.match(text) else (found, None)
 
 
-def _duration(text: str) -> int | None:
-    if match := DURATION.search(text):
-        # A range isn't a commitment to one end date.
-        prefix = text[:match.start()].rstrip()
-        if not re.search(r"\d\s*(?:[-–—]|до|to)\s*$", prefix, re.I):
-            return int(match[1])
-    return 7 if WEEK.search(text) else None
-
-
 @dataclass
 class Trip:
     month: date | None = None
     start: date | None = None
     end: date | None = None
-    duration: int | None = None
     destination: str | None = None
     origin: str | None = None
     transport: str | None = None
@@ -109,14 +102,13 @@ class Trip:
     def restore(cls, saved: dict | None) -> "Trip":
         saved = saved or {}
         date_fields = {key: date.fromisoformat(saved[key]) if saved.get(key) else None for key in ("month", "start", "end")}
-        return cls(**date_fields, duration=saved.get("duration"), destination=saved.get("destination"),
+        return cls(**date_fields, destination=saved.get("destination"),
                    origin=saved.get("origin"), transport=saved.get("transport"), sea=saved.get("sea"))
 
     def snapshot(self) -> dict:
         return {
             **{name: value.isoformat() if value else None
                for name, value in (("month", self.month), ("start", self.start), ("end", self.end))},
-            "duration": self.duration,
             "destination": self.destination,
             "origin": self.origin,
             "transport": self.transport,
@@ -136,28 +128,35 @@ class Trip:
     def read(self, text: str, now: datetime, field: str | None = None) -> None:
         today = now.date()
         text = text.strip()
+        if re.fullmatch(r"(?:другие даты|other dates|different dates)[.!]?", text, re.I):
+            self.start = self.end = None
+            return
         month = _month(text, today)
         anchor = (self.start if field == "travel_end" else self.month) if field != "travel_reschedule" else None
         start, end = _days(text, now, anchor)
-        if duration := _duration(text):
-            self.duration = duration
-        if start and end and today <= start <= end and (end - start).days < MAX_TRIP_DAYS:
+        if start and end:
+            if not today <= start <= end or (end - start).days >= MAX_TRIP_DAYS:
+                return
             # An explicitly supplied complete range supersedes an earlier partial answer.
             self.month, self.start, self.end = start.replace(day=1), start, end
             return
         if field == "travel_end" and end is None:
             start, end = None, start
         if field == "travel_reschedule" and start and start >= today:
-            if self.start and self.end:
-                self.duration = (self.end - self.start).days + 1
             self.start = self.end = self.month = None
-        if field in (None, "travel", "travel_month", "travel_reschedule") and month and month >= today.replace(day=1):
-            self.month = month
+        if month and month >= today.replace(day=1):
+            if start is None and end is None and month != self.month:
+                self.start = self.end = None
+                self.month = month
+            elif field in (None, "travel", "travel_month", "travel_reschedule"):
+                self.month = month
         if start:
             first, last = self.start_bounds(today)
             if first <= start and (last is None or start <= last):
                 self.start = start
                 self.month = start.replace(day=1)
+        if field == "travel_end" and end and self.start and end.month != self.start.month:
+            return
         if end and end >= today and (self.start is None or 0 <= (end - self.start).days < MAX_TRIP_DAYS):
             self.end = end
         # Reject a conflicting month/end pair rather than producing an impossible picker.
@@ -175,17 +174,15 @@ class Trip:
         if not self.start:
             first, last = self.start_bounds(today)
             return ("travel_start", tr(
-                "В какой день выезжаете? Укажите дату начала поездки.",
-                "What day are you leaving? Enter the trip’s start date.",
+                "Какого числа начнётся поездка? Выберите день начала.",
+                "What day of the month will your trip start? Select the starting day.",
             ), date_input(first, last))
         if not self.end:
-            last = self.start + timedelta(days=MAX_TRIP_DAYS - 1)
-            value = (self.start + timedelta(days=self.duration - 1)
-                     if self.duration and self.duration <= MAX_TRIP_DAYS else None)
+            last = self.start.replace(day=calendar.monthrange(self.start.year, self.start.month)[1])
             return ("travel_end", tr(
-                "В какой день заканчивается поездка? Укажите дату окончания.",
-                "What day does the trip end? Enter the end date.",
-            ), date_input(self.start, last, value))
+                "Какого числа завершится поездка? Выберите последний день.",
+                "What day of the month will your trip end? Select the final day.",
+            ), date_input(self.start, last))
         if not self.destination:
             return ("travel_destination", tr("Куда вы едете?", "Where are you going?"), {})
         return None
@@ -195,3 +192,44 @@ def looks_like_place(text: str) -> bool:
     return bool(re.fullmatch(r"[^\W\d_]+(?:[ .'-]+[^\W\d_]+){0,4}", text.strip()) and
                 not MONTH_NAMED.search(text) and not RELATIVE_DAY.search(text) and not DATE_LITERAL.search(text)
                 and not re.fullmatch(r"да|ага|хочу|давай|yes|maybe|sure|okay|ok|ничего не менять|оставить как есть|не знаю|no change|leave it|i don.t know", text.strip(), re.I))
+
+
+def tier_presets():
+    # Editable budget scenarios relative to the standard envelope, not fares or market forecasts.
+    return [
+        {"id": "economy", "accommodation": "hostel", "flights": "economy", "multiplier": 0.7},
+        {"id": "standard", "accommodation": "hotel", "flights": "economy", "multiplier": 1.0},
+        {"id": "premium", "accommodation": "hotel", "flights": "business", "multiplier": 1.6},
+    ]
+
+
+def options_for(trip, text):
+    tiers = tier_presets()
+    tier = "premium" if re.search(r"премиум|люкс|premium|luxury", text, re.I) else "standard"
+    if re.search(r"бюджетн|экономн|budget|low.cost", text, re.I):
+        tier = "economy"
+    preset = next(option for option in tiers if option["id"] == tier)
+    accommodation = preset["accommodation"]
+    for pattern, kind in ((r"хостел|hostel", "hostel"), (r"отел|гостиниц|hotel", "hotel"),
+                          (r"апартамент|квартир|apartment", "apartment"),
+                          (r"без (?:отеля|ноч[её]вки|жилья)|no (?:hotel|accommodation)|у друзей|stay with friends", "none")):
+        if re.search(pattern, text, re.I):
+            accommodation = kind
+    flights = "unspecified"
+    if trip.transport == "flight":
+        flights = "business" if re.search(r"бизнес|business", text, re.I) else "economy"
+    elif trip.transport or re.search(r"без (?:авиа|перел[её]т|самол[её]т)|не (?:нужны? (?:авиа|пере)|лечу|летим)|no flights?|without (?:a )?flight", text, re.I):
+        flights = "none"
+    return {"tier": tier, "accommodation": accommodation if trip.start < trip.end else "none",
+            "flights": flights, "origin": trip.origin, "destination": trip.destination}
+
+
+def selection_note(options):
+    tiers = {"economy": tr("эконом", "economy"), "standard": tr("стандарт", "standard"), "premium": tr("премиум", "premium")}
+    lodging = {"hostel": tr("хостел", "hostel"), "hotel": tr("отель", "hotel"),
+               "apartment": tr("апартаменты", "apartment"), "none": tr("не требуется", "not needed")}
+    flights = {"economy": tr("экономкласс", "economy class"), "business": tr("бизнес-класс", "business class"),
+               "none": tr("не требуется", "not needed"), "unspecified": tr("не выбран", "undecided")}
+    return tr("Вариант поездки", "Trip option") + f": {tiers[options['tier']]}. " + tr("Проживание", "Accommodation") + (
+        f": {lodging[options['accommodation']]}. " + tr("Перелёт", "Flight") + f": {flights[options['flights']]}."
+    )

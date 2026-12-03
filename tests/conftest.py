@@ -71,3 +71,15 @@ def fake_gigachat(monkeypatch):
         replies["intent"] = intent
 
     return configure
+
+
+@pytest.fixture(autouse=True)
+def offline_travel_planner(monkeypatch):
+    # Planner tests supply their own listings; provider tests exercise its real parsing separately.
+    from app.services import goal_planning
+    from types import SimpleNamespace
+
+    async def empty_discovery(*args, **kwargs):
+        return SimpleNamespace(places=(), events=(), event_sources=())
+
+    monkeypatch.setattr(goal_planning, "discover_trip", empty_discovery)

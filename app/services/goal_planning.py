@@ -1,6 +1,6 @@
 """Rule-based goal intake, calendar slot allocation and confirmable drafts."""
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from urllib.parse import quote
 
@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.core.lang import tr
 from app.models.models import ConversationMessage
-from app.services import dates, insights, tasks, travel_intake
+from app.services import dates, insights, tasks, travel_intake, travel_itinerary
 from app.services.planning_input import date_input
 
 TRAVEL = re.compile(r"поездк|поехать|отпуск|путешеств|турци|стамбул|\b(?:itinerary|trip|vacation|travel|istanbul|turkey)\b", re.I)
@@ -27,7 +27,7 @@ NEGATED = re.compile(r"(?:\bбез|\bне|\bисключи\w*|\bwithout|\bno|\bn
 KEEP_PLACE = re.compile(r"^\s*(?:остав(?:ь(?:те)?|им)|keep)\s+(?:(?:только|only)\s+)?", re.I)
 EXPLICIT_PLACE = re.compile(r"\b(?:поездк\w*|поехать|съездить|путешеств\w*|отпуск\w*|каникул\w*)\s+(?:в|на)\s+|\b(?:trip|travel|go|visit)\s+(?:to\s+)?", re.I)
 PLACE_END = re.compile(r"[,.;!?\d]|\b(?:в|на|с|по|до|к|без|от|из|напрямую|in|on|at|from|through|until|for|without|and)\b", re.I)
-TRAVEL_REQUEST = re.compile(r"(?:спланир|состав\w*\s+(?:мне\s+)?(?:план|маршрут)|распиш|разбей|хочу\s+(?:поехать|съездить)|itinerary|(?:plan|organize)\b)", re.I)
+TRAVEL_REQUEST = re.compile(r"(?:запланир|спланир|состав\w*\s+(?:мне\s+)?(?:план|маршрут)|распиш|разбей|хочу\s+(?:поехать|съездить)|itinerary|(?:plan|organize)\b)", re.I)
 DELIVER = re.compile(r"^(?:сдать|отправить|submit|deliver|send)\s+", re.I)
 GOAL_INTENT = re.compile(r"^(?:(?:я\s+)?хочу\s+(?:научиться|освоить|подготовить|выучить|достичь|построить|разработать|организовать)|моя\s+цель\b|i (?:want|would like) to (?:learn|prepare|build|achieve|organize))", re.I)
 DECLINE = re.compile(r"^(?:стоп|отмен[аи]|позже|не сейчас|нет|cancel|stop|later|no|not now)[.!]?$", re.I)
@@ -45,6 +45,7 @@ class Step:
     fixed: bool = False
     support_context: dict[str, str] | None = None
     preferred_clock: time | None = None
+    itinerary: dict | None = None
 
 
 def _positive(pattern: re.Pattern, text: str):
@@ -90,7 +91,7 @@ def travel_origin(text: str) -> str | None:
 
 
 def travel_place(text: str, *, answer: bool = False) -> str | None:
-    caller_selected = KEEP_PLACE.match(text) or EXPLICIT_PLACE.search(text)
+    caller_selected = KEEP_PLACE.match(text) or EXPLICIT_PLACE.search(text) or PLACES_REQUEST.match(text)
     route = ROUTE_PLACES.search(text)
     if route and (destination := _place_value(route["ru_destination"] or route["en_destination"])):
         return destination
@@ -105,7 +106,12 @@ def travel_place(text: str, *, answer: bool = False) -> str | None:
     return None
 
 
+PLACES_REQUEST = re.compile(r"^(?:подбери|найди|составь|построй|предложи|распиши|find|build|suggest|plan)\s+(?:мне\s+|a\s+)?(?:пеший\s+)?(?:маршрут(?: путешествия| поездки)?|мероприятия(?: для поездки)?|экскурсии|(?:подробный )?план отдыха|программу отдыха|itinerary|events|walking route)(?:\s+(?:в|по|для|in|for|around)\s+|\s*$)", re.I)
+
+
 def travel_request(text: str) -> bool:
+    if PLACES_REQUEST.match(text):
+        return True
     if TRAVEL.search(text) and TRAVEL_REQUEST.search(text):
         return True
     if len(text) > 2_000 or text.endswith("?"):
@@ -173,7 +179,7 @@ def departure_step(text):
     return_legs = RETURN_LEG.findall(text)
     candidates = " ".join(return_legs) or text
     transport = next(((title, explanation) for pattern, title, explanation in DEPARTURE_TRANSPORTS
-                      if pattern.search(candidates)), None)
+                      if _positive(pattern, candidates)), None)
     if transport is not None:
         title, explanation = transport
     else:
@@ -349,8 +355,11 @@ def allocate(steps, start, end, profile, events, now, arrival=None, departure=No
                         candidate = right.astimezone(now.tzinfo)
                 if candidate + duration <= finish:
                     slots[idx] = (candidate, candidate + duration)
-                    busy.append(slots[idx])
-                    if ordered:
+                    if step.itinerary and step.itinerary["kind"] == "event":
+                        busy.append((candidate - timedelta(minutes=15), candidate + duration))
+                    else:
+                        busy.append(slots[idx])
+                    if ordered and not step.fixed:
                         earliest = candidate + duration
                     break
             if idx in slots:
@@ -387,9 +396,64 @@ async def pending(session, user, *, key="goal_clarification", within=None):
     return None
 
 
+async def travel_followup(session, user, text):
+    """Handle a repeated range or broad time preference immediately following a travel proposal."""
+    from app.services import chat
+
+    daytime = re.fullmatch(r"(?:дн[её]м|в дневное время|daytime|in the afternoon)[.!]?", text, re.I)
+    if not daytime and not travel_intake.TRIP_RANGE.fullmatch(text):
+        return None
+    draft_id = await pending(session, user, key="draft_id")
+    if draft_id is None:
+        return None
+    try:
+        draft = await chat.get_draft(session, user, draft_id)
+    except chat.DraftNotFound:
+        return None
+    if not draft.travel_options:
+        return None
+    tz = tasks.local_tz(user)
+    now = datetime.now(tz)
+    days = [date.fromisoformat(item["date"]) for item in draft.items]
+    first, last = min(days), max(days)
+    if not daytime:
+        entered = travel_intake.Trip(month=first.replace(day=1))
+        entered.read(text, now)
+        if (entered.start, entered.end) == (first, last):
+            return chat.proposal(draft, tz)
+        return None
+    steps = []
+    for index, item in enumerate(draft.items):
+        view = chat.item_view(item, index, tz)
+        begin, end = datetime.fromisoformat(view["start"]), datetime.fromisoformat(view["end"])
+        if view["all_day"] or begin.date() != end.date():
+            return chat.proposal(draft, tz, note=tr("Уточните время в строках плана.", "Set the times in the itinerary rows."))
+        fixed = bool(item.get("fixed"))
+        steps.append(Step(item["title"], None, None, int((end-begin).total_seconds() // 60),
+                          begin.date(), begin.time() if fixed else None, fixed))
+    events = await tasks.events_between(session, user, datetime.combine(first, time.min, tz),
+                                       datetime.combine(last + timedelta(days=1), time.min, tz), limit=10000)
+    slots = allocate(steps, first, last, user.profile or {}, events, now, hours=(time(12), time(18)))
+    if slots is None:
+        return chat.proposal(draft, tz, note=tr("Между 12:00 и 18:00 не хватает свободного времени. Выберите время в плане.",
+                                               "There is insufficient free time between noon and 6 pm. Choose times in the itinerary."))
+    draft.items = [dict(item, time=begin.strftime("%H:%M"), end_time=end.strftime("%H:%M"))
+                   for item, (begin, end) in zip(draft.items, slots)]
+    reply = chat.proposal(draft, tz)
+    await chat.update_draft_messages(session, user, draft.id, reply)
+    await session.commit()
+    return reply
+
+
 def flight_time(text, pattern):
     match = re.search(rf"(?:{pattern})\w*[^\d\n,;]{{0,22}}([01]?\d|2[0-3])[:.]([0-5]\d)", text, re.I)
     return time(int(match[1]), int(match[2])) if match else None
+
+
+async def discover_trip(destination, start, end, *, en):
+    from services.travel_discovery import discover
+
+    return await discover(destination, start, end, en=en)
 
 
 async def plan(session, user, goal, answers=(), *, field=None, two_day=False, travel=None):
@@ -425,6 +489,8 @@ async def plan(session, user, goal, answers=(), *, field=None, two_day=False, tr
                 trip.sea = False
         if prompt := trip.prompt(now.date()):
             next_field, question, calendar_field = prompt
+            if "planning_input" in calendar_field:
+                calendar_field["planning_input"]["purpose"] = next_field
             return clarification(goal, answers, question, next_field, calendar_field=calendar_field, trip=trip)
         start, end = trip.start, trip.end
         duration = (end - start).days + 1
@@ -481,8 +547,37 @@ async def plan(session, user, goal, answers=(), *, field=None, two_day=False, tr
         if start < now.date() or (end - start).days > 365:
             return clarification(goal, answers, tr("Какую ближайшую дату использовать для плана?", "Which upcoming date should I use for the plan?"),
                                  "slots", calendar_field=date_input(now.date(), end if deadline else None))
-    events = await tasks.events_between(session, user, datetime.combine(start, time.min, tz), datetime.combine(end + timedelta(days=1), time.min, tz), limit=10000)
-    slots = allocate(steps, start, end, user.profile or {}, events, now, arrival, departure, hours)
+    found = await discover_trip(trip.destination, start, end, en=en) if trip else None
+    city_zone = travel_itinerary.destination_zone(trip.destination, found.events) if trip else None
+    schedule_zone = city_zone or tz
+    schedule_now = now.astimezone(schedule_zone)
+    events = await tasks.events_between(session, user, datetime.combine(start, time.min, schedule_zone),
+                                       datetime.combine(end + timedelta(days=1), time.min, schedule_zone), limit=10000)
+    trip_note = None
+    if trip:
+        steps = travel_itinerary.enrich(steps, trip, found, text, schedule_zone, events, arrival, departure)
+        if city_zone:
+            for step in steps:
+                step.itinerary["destination_timezone"] = str(city_zone)
+        timed_events = sum(step.fixed for step in steps)
+        if timed_events:
+            trip_note = tr("В расписание включены опубликованные мероприятия. Проверьте наличие мест у организатора.",
+                          "The itinerary includes published events. Check availability with the organiser.")
+        elif found.event_sources:
+            trip_note = tr("В проверенных афишах на выбранные даты не нашлось подходящего по времени мероприятия.",
+                          "The checked listings did not yield an event that fits your dates and schedule.")
+        else:
+            trip_note = tr("Афиша на эти даты не подтверждена. Время посещений предложено для планирования.",
+                          "Event listings for these dates are unconfirmed. Visit times are suggested.")
+        if not found.places:
+            trip_note += " " + tr("Для остановок использован местный шаблон маршрута.", "The stops use the local itinerary template.")
+    if trip:
+        steps, slots, reduced = travel_itinerary.schedule(steps, trip, user.profile or {}, events, schedule_now, arrival, departure)
+        if reduced:
+            trip_note += " " + tr("В загруженные дни оставлены только остановки, которые помещаются в календарь.",
+                                  "Crowded days show only the stops that fit your calendar.")
+    else:
+        slots = allocate(steps, start, end, user.profile or {}, events, now, arrival, departure, hours)
     if not slots:
         if trip is not None:
             return clarification(goal, answers, tr("В выбранные даты не хватает свободного времени. С какого дня начать поездку?",
@@ -491,28 +586,43 @@ async def plan(session, user, goal, answers=(), *, field=None, two_day=False, tr
         return clarification(goal, answers, tr("На какую дату перенести начало плана?", "On what other date should the plan start?"),
                              "slots", calendar_field=date_input(now.date()))
     note = tr("Время предложено по вашему календарю. Проверьте шаги перед сохранением.", "The suggested times fit your calendar. Review the steps before saving.")
+    if trip_note:
+        note += " " + trip_note
+        if city_zone and str(city_zone) != str(tz):
+            note += " " + tr(f"Часовой пояс на месте — {city_zone}; в календаре — {tz}.",
+                              f"The destination uses {city_zone}; your calendar uses {tz}.")
+        elif not city_zone:
+            note += " " + tr(f"Часовой пояс места не подтверждён, используется {tz}.",
+                              f"The destination timezone is unconfirmed; times use {tz}.")
     if topic:
         source = await public_reference(topic, en)
         if source:
             note += "\n" + tr("Справка", "Background") + f" ({topic}): {source['text']} {source['url']}"
         else:
             note += " " + tr("Веб-справку получить не удалось.", "Online background information was unavailable.")
-    return await _step_proposal(session, user, steps, slots, now, tr("План по вашей цели", "Your goal plan"), note)
+    return await _step_proposal(session, user, steps, slots, now, tr("План по вашей цели", "Your goal plan"), note,
+                                travel_options=travel_intake.options_for(trip, text) if trip else None)
 
 
-async def _step_proposal(session, user, steps, slots, now, title, note):
+async def _step_proposal(session, user, steps, slots, now, title, note, *, travel_options=None):
     from app.services import chat
 
     items = []
     for idx, (step, (begin, finish)) in enumerate(zip(steps, slots)):
-        parsed = dates.Parsed(date=begin.date(), time=begin.time(), end_time=finish.time())
+        begin, finish = begin.astimezone(now.tzinfo), finish.astimezone(now.tzinfo)
+        parsed = dates.Parsed(date=begin.date(), time=begin.time(), end_time=finish.time(),
+                              end_date=finish.date() if finish.date() > begin.date() else None)
         item = chat.build_item(step.title, parsed, now, fixed=step.fixed)
         context = step.support_context or {}
         details = "\n".join(filter(None, (step.explanation, step.benefit)))
         item.update(goal_step_id=idx, explanation=step.explanation, benefit=step.benefit,
                     description=details or None, support_context=context, location=context.get("location"))
+        if step.itinerary:
+            item["itinerary_detail"] = step.itinerary
         items.append(item)
-    draft = await chat.create_draft(session, user, items)
+    if travel_options:
+        items.sort(key=lambda item: (item["date"], item["time"]))
+    draft = await chat.create_draft(session, user, items, travel_options=travel_options)
     return chat.proposal(draft, now.tzinfo, answer=title, note=note)
 
 

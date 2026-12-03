@@ -149,6 +149,8 @@ async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboar
     en = user.language == "en"
     planning = PLANNING_REPLY.fullmatch(text)
     state = await goal_planning.pending(session, user)
+    if not state and (trip_reply := await goal_planning.travel_followup(session, user, text)):
+        return trip_reply
     explicit = goal_planning.EXPLICIT.match(text) or (not state and goal_planning.GOAL_INTENT.search(text)) or (goal_planning.travel_request(text) and not state)
     is_other_action = chat.command(text) or guided_assistant.UNRELATED_START.match(text) or chat.is_delete_request(text) or chat.is_complete_request(text) or chat.is_change_request(text)
     if planning or explicit or (state or onboarding_planning) and not is_other_action:

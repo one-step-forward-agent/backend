@@ -10,14 +10,14 @@ import json
 from sqlalchemy import text
 
 from app.core.database import engine
-from app.core.dataenc import ENCRYPTED_COLUMNS, decrypt, email_index, encrypt
+from app.core.dataenc import ROTATION_COLUMNS, decrypt, email_index, encrypt
 
 BATCH = 500
 
 
 async def main() -> None:
     async with engine.begin() as connection:
-        for table, column, kind in ENCRYPTED_COLUMNS:
+        for table, column, kind in ROTATION_COLUMNS:
             context = f"{table}.{column}"
             last_id, changed = 0, 0
             while True:

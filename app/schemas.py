@@ -278,6 +278,7 @@ class EventRead(EventCreate):
     team_task: TeamTaskExecution | None = None
     support_context: dict[str, str] | None = None
     step_support: dict | None = None
+    itinerary_detail: dict | None = None
 
     @computed_field
     @property
@@ -552,6 +553,12 @@ class BotEditRequest(BaseModel):
 
 class BotRemoveRequest(BaseModel):
     index: int = Field(ge=0, lt=40)
+
+
+class TravelOptionsSelection(BaseModel):
+    tier: Literal["economy", "standard", "premium"]
+    accommodation: Literal["hostel", "hotel", "apartment", "none"]
+    flights: Literal["unspecified", "economy", "business", "none"]
 
 
 class DraftCalendars(BaseModel):

@@ -607,6 +607,7 @@ class AssistantDraft(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     items: Mapped[list[dict]] = mapped_column(EncryptedJSON("assistant_drafts.items"))
+    travel_options: Mapped[dict | None] = mapped_column(EncryptedJSON("assistant_drafts.travel_options"))
     # {"index": n, "field": "title" | "date" | "time"} while the bot waits for a new value
     # none_as_null: "not waiting" must be SQL NULL — JSON null made every draft look like it waited for an edit
     awaiting: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))

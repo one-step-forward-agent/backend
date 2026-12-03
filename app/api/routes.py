@@ -38,6 +38,7 @@ from app.schemas import (
     RatingRequest,
     UndoRequest,
     DraftCalendars,
+    TravelOptionsSelection,
     DraftUpdate,
     EventCreate,
     EventRead,
@@ -268,6 +269,8 @@ async def _read_events(session: AsyncSession, user: User, events: list[Event]) -
             "team_task": TeamTaskExecution(**execution[event.id]) if event.id in execution else None,
             "description": goal_step_metadata.legacy_comment(event.description) if event.source == "assistant" else event.description,
             **goal_step_metadata.fields(event.title, event.location, saved.get("context"), saved.get("guidance")),
+            **goal_step_metadata.itinerary_for(saved, event.start_at.astimezone(tasks.local_tz(user)),
+                                               event.end_at.astimezone(tasks.local_tz(user)), event.all_day),
         }))
     return results
 
@@ -564,6 +567,16 @@ async def update_draft(draft_id: int, payload: DraftUpdate, user: User = Depends
         raise HTTPException(status_code=404, detail="Черновик не найден") from None
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+@router.put("/assistant/drafts/{draft_id}/travel-options")
+async def draft_travel_options(draft_id: int, payload: TravelOptionsSelection, user: User = Depends(get_current_user), session: AsyncSession = Depends(get_session)):
+    try:
+        return await chat.set_travel_options(session, user, draft_id, payload.model_dump())
+    except chat.DraftNotFound:
+        raise HTTPException(status_code=404, detail="Черновик не найден") from None
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.post("/assistant/drafts/{draft_id}/calendars")

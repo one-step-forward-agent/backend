@@ -35,8 +35,7 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 PREFIX = "enc:v1:"
-# Every encrypted column as (table, column, kind); the context of a value is "table.column".
-# python -m app.core.reencrypt rewrites exactly these.
+# This registry is also consumed by historical migration 0047, before newer columns exist.
 ENCRYPTED_COLUMNS = (
     ("users", "email", "text"),
     ("users", "name", "text"),
@@ -71,6 +70,8 @@ ENCRYPTED_COLUMNS = (
     ("team_messages", "content", "text"),
     ("team_messages", "reply", "json"),
 )
+# Extend the rotation registry separately for new columns on tables that already existed at 0047.
+ROTATION_COLUMNS = ENCRYPTED_COLUMNS + (("assistant_drafts", "travel_options", "json"),)
 UNREADABLE = "[не удалось расшифровать]"
 
 

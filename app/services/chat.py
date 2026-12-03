@@ -303,12 +303,23 @@ def storable(reply: dict | None) -> dict | None:
     """The reply as kept in the history; a huge agenda is kept as its summary."""
     if reply is None:
         return None
-    if len(json.dumps(reply, ensure_ascii=False, default=str)) > MAX_STORED_REPLY:
+    # A bounded itinerary may include source links and detailed stops in each of 40 editable rows.
+    limit = 512_000 if reply.get("travel_options") else MAX_STORED_REPLY
+    if len(json.dumps(reply, ensure_ascii=False, default=str)) > limit:
         return {"kind": "answer", "text": summarize(reply)}
     return reply
 
 
 async def remember(session: AsyncSession, user_id: int, role: str, content: str, reply: dict | None = None) -> ConversationMessage:
+    if role == "assistant" and reply and reply.get("kind") == "proposal" and reply.get("travel_options"):
+        # A follow-up reuses the same itinerary. Keep one actionable proposal in persisted history.
+        earlier = await session.scalars(select(ConversationMessage).where(
+            ConversationMessage.user_id == user_id, ConversationMessage.draft_id == reply["draft_id"],
+        ))
+        for previous in earlier:
+            previous.content = tr("План поездки обновлён ниже.", "The updated itinerary is below.")
+            previous.reply = {"kind": "answer", "text": previous.content}
+            previous.draft_id = None
     message = ConversationMessage(
         user_id=user_id,
         role=role,
@@ -1251,6 +1262,8 @@ def local_items(text: str, now: datetime) -> list[dict]:
 
 
 def item_view(item: dict, index: int, tz: ZoneInfo) -> dict:
+    from app.services import travel_itinerary
+
     day = date.fromisoformat(item["date"])
     start, end, all_day = tasks.event_bounds(
         day,
@@ -1270,6 +1283,7 @@ def item_view(item: dict, index: int, tz: ZoneInfo) -> dict:
     return {
         **item,
         **support,
+        **travel_itinerary.render_stops(item.get("itinerary_detail"), start, end, all_day),
         "index": index,
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -1311,6 +1325,30 @@ def default_calendars(user: User, targets: list[dict]) -> list[str]:
     return next(([slug] for slug in DEFAULT_CALENDARS if slug in slugs), [])
 
 
+def travel_options_view(draft):
+    from app.services.travel_intake import tier_presets
+
+    if not draft.travel_options:
+        return {}
+    days = [date.fromisoformat(item["date"]) for item in draft.items if item.get("date")]
+    nights = (max(days) - min(days)).days if days else 0
+    options = dict(draft.travel_options, nights=nights, tiers=tier_presets())
+    if not nights:
+        options["accommodation"] = "none"
+    return {"travel_options": options}
+
+
+async def set_travel_options(session, user, draft_id, selection):
+    draft = await get_draft(session, user, draft_id, for_update=True)
+    if not draft.travel_options:
+        raise ValueError(tr("У этого черновика нет вариантов поездки.", "This draft has no travel options."))
+    draft.travel_options = {**draft.travel_options, **selection}
+    reply = proposal(draft, tasks.local_tz(user))
+    await update_draft_messages(session, user, draft.id, reply)
+    await session.commit()
+    return reply
+
+
 def proposal(draft: AssistantDraft, tz: ZoneInfo, answer: str | None = None, note: str | None = None) -> dict:
     if draft.items and draft.items[0].get("action") == "delete":
         item = draft.items[0]
@@ -1329,6 +1367,7 @@ def proposal(draft: AssistantDraft, tz: ZoneInfo, answer: str | None = None, not
     return {
         "kind": "proposal",
         **({"goal_plan": True} if any("goal_step_id" in item for item in draft.items) else {}),
+        **travel_options_view(draft),
         "draft_id": draft.id,
         "events": [item_view(item, index, tz) for index, item in enumerate(draft.items)],
         "answer": answer,
@@ -1339,7 +1378,7 @@ def proposal(draft: AssistantDraft, tz: ZoneInfo, answer: str | None = None, not
     }
 
 
-async def create_draft(session: AsyncSession, user: User, items: list[dict]) -> AssistantDraft:
+async def create_draft(session: AsyncSession, user: User, items: list[dict], *, travel_options=None) -> AssistantDraft:
     await session.execute(
         delete(AssistantDraft).where(AssistantDraft.user_id == user.id, AssistantDraft.created_at < datetime.now(timezone.utc) - DRAFT_LIFETIME)
     )
@@ -1348,15 +1387,20 @@ async def create_draft(session: AsyncSession, user: User, items: list[dict]) -> 
         await update_draft_messages(session, user, old.id, {"kind": "cancelled", "text": tr(SUPERSEDED_TEXT, SUPERSEDED_TEXT_EN)})
         await session.delete(old)
     targets = await calendar_targets(session, user)
-    draft = AssistantDraft(user_id=user.id, items=items[:MAX_DRAFT_ITEMS], awaiting=None, targets=targets, calendars=default_calendars(user, targets))
+    draft = AssistantDraft(user_id=user.id, items=items[:MAX_DRAFT_ITEMS], travel_options=travel_options, awaiting=None, targets=targets, calendars=default_calendars(user, targets))
     session.add(draft)
     await session.commit()
     await session.refresh(draft)
     return draft
 
 
-async def get_draft(session: AsyncSession, user: User, draft_id: int) -> AssistantDraft:
-    draft = await session.get(AssistantDraft, draft_id)
+async def get_draft(session: AsyncSession, user: User, draft_id: int, *, for_update=False) -> AssistantDraft:
+    if for_update:
+        draft = await session.scalar(select(AssistantDraft).where(
+            AssistantDraft.user_id == user.id, AssistantDraft.id == draft_id,
+        ).with_for_update().execution_options(populate_existing=True))
+    else:
+        draft = await session.get(AssistantDraft, draft_id)
     if not draft or draft.user_id != user.id:
         raise DraftNotFound
     return draft
@@ -1511,7 +1555,7 @@ def _refresh_step_context(item: dict, original: dict) -> None:
         return
     item["goal_step_id"] = original["goal_step_id"]
     if item["title"] != original["title"]:
-        for key in ("explanation", "benefit", "support_context", "step_support"):
+        for key in ("explanation", "benefit", "support_context", "step_support", "itinerary_detail"):
             item.pop(key, None)
         if item.get("description") == original.get("description"):
             item["description"] = None
@@ -1519,7 +1563,7 @@ def _refresh_step_context(item: dict, original: dict) -> None:
         if item.get("location") == context.get("location"):
             item["location"] = None
     elif item.get("location") == original.get("location"):
-        item.update({key: original[key] for key in ("explanation", "benefit", "support_context") if key in original})
+        item.update({key: original[key] for key in ("explanation", "benefit", "support_context", "itinerary_detail") if key in original})
 
 
 async def apply_edit_text(session: AsyncSession, user: User, draft: AssistantDraft, text: str, tz: ZoneInfo) -> dict | None:
@@ -1751,7 +1795,7 @@ async def apply_changes(session: AsyncSession, user: User, items: list[dict], tz
 
 
 async def confirm_draft(session: AsyncSession, user: User, draft_id: int, scope: str = "one") -> dict:
-    draft = await get_draft(session, user, draft_id)
+    draft = await get_draft(session, user, draft_id, for_update=True)
     tz = tasks.local_tz(user)
     items = list(draft.items)
     from app.services import proactivity
@@ -1781,6 +1825,13 @@ async def confirm_draft(session: AsyncSession, user: User, draft_id: int, scope:
         return reply
     changes = [item for item in items if isinstance(item.get("event_id"), int)]
     # Drafts made before the choice (calendars NULL) keep the old way: to Google when it is connected
+    if draft.travel_options and items and not changes:
+        from app.services import travel_intake
+
+        summary = travel_intake.selection_note(travel_options_view(draft)["travel_options"])
+        first_index = min(range(len(items)), key=lambda index: (items[index]["date"], items[index].get("time") or ""))
+        first = items[first_index]
+        items[first_index] = {**first, "description": "\n".join(filter(None, (first.get("description"), summary)))}
     firsts, ids = await tasks.create_tasks(session, user, [item for item in items if item not in changes], push_google=calendars is None or "google" in calendars)
     exported = await export_new(session, user, calendars, ids)
     changed = await apply_changes(session, user, changes, tz) if changes else []
@@ -1799,9 +1850,11 @@ async def confirm_draft(session: AsyncSession, user: User, draft_id: int, scope:
         for row in event_rows:
             saved = goal_step_metadata.decode(notes.get(row["id"]), row["title"])
             row.update(goal_step_metadata.fields(row["title"], row.get("location"), saved.get("context"), saved.get("guidance")))
+            row.update(goal_step_metadata.itinerary_for(saved, datetime.fromisoformat(row["start"]), datetime.fromisoformat(row["end"]), row.get("all_day", False)))
     reply = {
         "kind": "updated" if changed and not firsts else "created",
         **({"goal_plan": True} if goal_plan else {}),
+        **travel_options_view(draft),
         "events": event_rows + [event_view(event, tz) for event in changed],
         "event_ids": ids,
         "answer": None,
