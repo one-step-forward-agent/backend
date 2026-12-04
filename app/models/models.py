@@ -710,6 +710,7 @@ class ProductJourneyVisit(Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     active_ms: Mapped[int] = mapped_column(Integer)
     transition_action: Mapped[str | None] = mapped_column(String(120))
+    start_actions: Mapped[dict[str, int]] = mapped_column(JSONB, default=dict, server_default="{}")
 
 
 class MetricRegistration(Base):

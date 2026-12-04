@@ -8,7 +8,7 @@ from app.core.auth import decode_access_token
 from app.core.database import get_session
 from app.journey_schemas import VisitSnapshot
 from app.models.models import User
-from app.services.journeys import JourneyConflict, record_visit
+from app.services.journeys import JourneyActionsLimit, JourneyConflict, record_visit
 
 router = APIRouter(prefix="/api/journeys", tags=["journeys"])
 
@@ -38,6 +38,8 @@ async def write_visit(
         raise HTTPException(401, "Сначала войдите в Deyla", headers={"Cache-Control": "no-store"})
     try:
         await record_visit(session, snapshot, user_id)
+    except JourneyActionsLimit:
+        raise HTTPException(422, "Слишком много разных действий за посещение", headers={"Cache-Control": "no-store"}) from None
     except JourneyConflict:
         raise HTTPException(409, "Путь уже связан с другой записью", headers={"Cache-Control": "no-store"}) from None
     return Response(status_code=204, headers={"Cache-Control": "no-store"})

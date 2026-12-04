@@ -3,7 +3,7 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import groupby
 from uuid import UUID
@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.journey_schemas import (
-    ActionCount, CohortKey, Journey, JourneyAnalytics, JourneyCoverage, JourneyPattern,
+    MAX_START_ACTIONS, ActionCount, CohortKey, Journey, JourneyAnalytics, JourneyCoverage, JourneyPattern,
     JourneySort, PatternDeviation, PatternMode, PatternVisit, Visit, VisitSnapshot,
 )
 from app.models.models import ProductJourney, ProductJourneyVisit, User
@@ -26,6 +26,10 @@ MAX_PATTERNS = 100
 _CURSOR_CIPHER = Fernet(base64.urlsafe_b64encode(
     hashlib.sha256(f"deyla-journey-cursor-v1:{settings.secret_key}".encode()).digest(),
 ))
+
+
+class JourneyActionsLimit(Exception):
+    pass
 
 
 class JourneyConflict(Exception):
@@ -80,6 +84,14 @@ async def record_visit(session: AsyncSession, snapshot: VisitSnapshot, user_id: 
     else:
         if (current.page, current.route, current.entered_at) != (snapshot.page, snapshot.route, snapshot.entered_at):
             raise JourneyConflict
+        if snapshot.start_actions:
+            # Counts are cumulative within this visit. A retried or delayed snapshot cannot add clicks twice.
+            merged = dict(current.start_actions)
+            for code, count in snapshot.start_actions.items():
+                merged[code] = max(merged.get(code, 0), count)
+            if len(merged) > MAX_START_ACTIONS:
+                raise JourneyActionsLimit
+            current.start_actions = merged
         current.active_ms = max(current.active_ms, snapshot.active_ms)
         current.observed_at = max(current.observed_at, snapshot.observed_at)
         # A late heartbeat may omit the action recorded by the navigation request.
@@ -92,12 +104,18 @@ async def record_visit(session: AsyncSession, snapshot: VisitSnapshot, user_id: 
     await session.commit()
 
 
+def _action_counts(counts: dict[str, int]) -> list[ActionCount]:
+    return [ActionCount(action=code, count=count)
+            for code, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+
+
 def _to_visit(visit, next_visit) -> Visit:
     consecutive = next_visit is not None and visit.visit_index + 1 == next_visit.visit_index
     return Visit(
         visit_index=visit.visit_index, page=visit.page, route=visit.route,
         entered_at=visit.entered_at, active_ms=visit.active_ms,
         transition_action=visit.transition_action if consecutive else None,
+        start_actions=_action_counts(visit.start_actions),
     )
 
 
@@ -110,7 +128,9 @@ def _sort_journeys(journeys: list[Journey], sort: JourneySort) -> None:
 
 def _windows(visits: list[ProductJourneyVisit], mode: PatternMode):
     if mode in ("exact", "similar"):
-        if len(visits) >= 2 and all(visit.visit_index == index for index, visit in enumerate(visits)):
+        if (len(visits) >= 2 or (len(visits) == 1 and visits[0].page == "Start")) and all(
+            visit.visit_index == index for index, visit in enumerate(visits)
+        ):
             yield visits
         return
     size = 2 if mode == "transition" else 3
@@ -120,7 +140,14 @@ def _windows(visits: list[ProductJourneyVisit], mode: PatternMode):
             yield window
 
 
-type Observations = list[tuple[int | None, list[ProductJourneyVisit]]]
+@dataclass
+class _Observation:
+    user_id: int | None
+    visits: list[ProductJourneyVisit]
+    repeated_actions: dict[int, Counter[str]] = field(default_factory=dict)
+
+
+type Observations = list[_Observation]
 
 
 @dataclass(frozen=True)
@@ -134,8 +161,8 @@ class _Candidate:
 def _support(observations: Observations) -> SignatureSupport:
     return SignatureSupport(
         journeys=len(observations),
-        accounts=frozenset(user_id for user_id, _ in observations if user_id is not None),
-        guests=sum(user_id is None for user_id, _ in observations),
+        accounts=frozenset(o.user_id for o in observations if o.user_id is not None),
+        guests=sum(o.user_id is None for o in observations),
     )
 
 
@@ -161,19 +188,23 @@ def _ranked_patterns(groups, mode: PatternMode) -> list[_Candidate]:
 def _pattern_view(candidate: _Candidate, groups: dict[Signature, Observations], total: int, mode: PatternMode) -> JourneyPattern:
     positions: list[list[ProductJourneyVisit]] = [[] for _ in candidate.signature]
     actions: list[Counter[str]] = [Counter() for _ in candidate.signature]
+    start_actions: list[Counter[str]] = [Counter() for _ in candidate.signature]
     deviations: Counter[float] = Counter()
     starts = []
     for signature, deviation in candidate.variants.items():
         observations = groups[signature]
         deviations[deviation] += len(observations)
         alignment = align(candidate.signature, signature)
-        for _, observed in observations:
+        for observation in observations:
+            observed = observation.visits
             starts.append(observed[0].entered_at)
             for position, index in enumerate(alignment):
                 if index is None:
                     continue
                 visit = observed[index]
                 positions[position].append(visit)
+                start_actions[position].update(visit.start_actions)
+                start_actions[position].update(observation.repeated_actions.get(index, {}))
                 if (position + 1 < len(alignment) and alignment[position + 1] == index + 1
                         and visit.transition_action):
                     actions[position][visit.transition_action] += 1
@@ -182,10 +213,8 @@ def _pattern_view(candidate: _Candidate, groups: dict[Signature, Observations], 
             page=page, route=route, support=len(steps),
             active_ms=round(sum(step.active_ms for step in steps) / len(steps)),
             first_seen_at=min(step.entered_at for step in steps), last_seen_at=max(step.entered_at for step in steps),
-            transition_actions=[
-                ActionCount(action=action, count=count)
-                for action, count in sorted(actions[position].items(), key=lambda item: (-item[1], item[0]))
-            ],
+            transition_actions=_action_counts(actions[position]),
+            start_actions=_action_counts(start_actions[position]),
         )
         for position, ((page, route), steps) in enumerate(zip(candidate.signature, positions))
     ]
@@ -215,14 +244,18 @@ def _popular_patterns(rows, cohort: CohortKey, limit: int, mode: PatternMode):
         key = None if cohort == "all" else first.utm.get(cohort)
         totals[key] += 1
         visits = [row.ProductJourneyVisit for row in items]
-        seen = set()
+        seen: dict[Signature, _Observation] = {}
         for window in _windows(visits, mode):
             signature = tuple((visit.page, visit.route) for visit in window)
             if signature in seen:
+                # A repeated fragment still has one supporting journey, but its later Start visits contributed more clicks.
+                for index, visit in enumerate(window):
+                    if visit.start_actions:
+                        seen[signature].repeated_actions.setdefault(index, Counter()).update(visit.start_actions)
                 continue
-            seen.add(signature)
-            # Count one occurrence per journey and use its first match for measurements.
-            groups[key][signature].append((first.user_id, window))
+            observation = _Observation(first.user_id, window)
+            seen[signature] = observation
+            groups[key][signature].append(observation)
 
     patterns = []
     shown = Counter()

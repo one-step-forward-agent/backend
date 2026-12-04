@@ -339,3 +339,64 @@ async def test_similar_paths_aggregate_disjoint_routes_and_show_deviation(client
     assert [step["support"] for step in steps] == [4, 4, 4, 3]
     assert steps[0]["active_ms"] == 2_500
     assert steps[1]["transition_actions"] == [{"action": "go.calendar", "count": 3}]
+
+
+async def test_landing_actions_stay_on_their_visit_across_retries_claims_and_repeated_edges(client, actors):
+    (_, admin), (actor_id, actor), _ = actors
+    now = datetime.now(timezone.utc) - timedelta(minutes=3)
+    campaign = uuid4().hex
+    click, shown, cta = ("landing.demo", "landing.demo.response", "landing.demo.register")
+    login = ("LoginPage", "/login")
+
+    async def put(row, headers=None, **extra):
+        response = await client.post(INGEST, headers=headers or {}, json={**row, **extra})
+        assert response.status_code == 204, response.text
+
+    for offset, owner in ((0, actor), (30, {})):
+        journey = uuid4()
+        start = snapshot(journey, now + timedelta(seconds=offset), 0, "Start", "/", utm={"utm_campaign": campaign})
+        await put(start, start_actions={click: 2, shown: 1})
+        await put(start, start_actions={click: 2, shown: 1})
+        await put(start, start_actions={click: 1, cta: 1}, transition_action=cta)
+        for index, (page, route) in enumerate([login, ("Start", "/"), login], start=1):
+            values = {"start_actions": {click: 3}} if index == 2 else {}
+            await put(snapshot(journey, now + timedelta(seconds=offset + index), index, page, route), owner, **values)
+
+    params = filters(now.date(), utm_campaign=campaign)
+    personal = await client.get(ANALYTICS, headers=admin, params={**params, "user_id": actor_id})
+    path, = personal.json()["journeys"]
+    def counts(visit):
+        return {row["action"]: row["count"] for row in visit["start_actions"]}
+
+    assert counts(path["visits"][0]) == {click: 2, shown: 1, cta: 1}
+    assert counts(path["visits"][2]) == {click: 3}
+    assert all(not counts(path["visits"][i]) for i in (1, 3))
+    for mode in ("exact", "similar", "transition", "fragment"):
+        response = await client.get(ANALYTICS, headers=admin, params={**params, "mode": "cohorts", "pattern_mode": mode})
+        pattern = next(p for p in response.json()["patterns"] if p["visits"][0]["page"] == "Start")
+        assert pattern["linked_users"] == pattern["guest_journeys"] == 1
+        visits = pattern["visits"]
+        assert counts(visits[0]) == {click: 10 if mode == "transition" else 4, shown: 2, cta: 2}
+        if len(visits) > 2:
+            assert counts(visits[2]) == {click: 6}
+        assert visits[0]["transition_actions"] == [{"action": cta, "count": 2}]
+
+
+async def test_single_start_reports_without_a_navigation_and_bounds_action_payloads(client, actors):
+    (_, admin), *_ = actors
+    now = datetime.now(timezone.utc) - timedelta(minutes=1)
+    campaign = uuid4().hex
+    start = snapshot(uuid4(), now, 0, "Start", "/", utm={"utm_campaign": campaign})
+    for invalid in ({"landing.bad key": 1}, {"landing.demo": -1}, {"landing.demo": True},
+                    {"landing.demo": 1_000_001}, {f"landing.{i}": 1 for i in range(257)}):
+        assert (await client.post(INGEST, json={**start, "start_actions": invalid})).status_code == 422
+    assert (await client.post(INGEST, json={**start, "page": "LoginPage", "start_actions": {"landing.demo": 1}})).status_code == 422
+    for count in (1, 2):
+        response = await client.post(INGEST, json={**start, "journey_id": str(uuid4()), "start_actions": {"landing.demo": count}})
+        assert response.status_code == 204
+    for mode in ("exact", "similar"):
+        result = await client.get(ANALYTICS, headers=admin, params=filters(now.date(), utm_campaign=campaign, mode="cohorts", pattern_mode=mode))
+        pattern, = result.json()["patterns"]
+        visit, = pattern["visits"]
+        assert visit["start_actions"] == [{"action": "landing.demo", "count": 3}]
+        assert visit["transition_actions"] == []

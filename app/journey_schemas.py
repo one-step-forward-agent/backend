@@ -11,6 +11,15 @@ UtmValue = Annotated[str, Field(min_length=1, max_length=500, pattern=r"^[^\x00-
 ActionCode = Annotated[str, Field(max_length=120, pattern=r"^[a-zA-Z][a-zA-Z0-9._-]*$")]
 
 
+MAX_START_ACTIONS = 256
+StartActionCount = Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
+
+
+class ActionCount(BaseModel):
+    action: str
+    count: int
+
+
 class VisitSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -24,9 +33,12 @@ class VisitSnapshot(BaseModel):
     expect_authenticated: bool = False
     transition_action: ActionCode | None = None
     utm: dict[UtmKey, UtmValue] = Field(default_factory=dict)
+    start_actions: dict[ActionCode, StartActionCount] = Field(default_factory=dict, max_length=MAX_START_ACTIONS)
 
     @model_validator(mode="after")
     def check_times(self):
+        if self.start_actions and self.page != "Start":
+            raise ValueError("Landing actions belong to Start visits")
         now = datetime.now(timezone.utc)
         oldest = now - timedelta(days=7)
         latest = now + timedelta(minutes=5)
@@ -46,6 +58,7 @@ class Visit(BaseModel):
     entered_at: datetime
     active_ms: int
     transition_action: str | None
+    start_actions: list[ActionCount] = Field(default_factory=list)
 
 
 class Journey(BaseModel):
@@ -58,11 +71,6 @@ class Journey(BaseModel):
     visits: list[Visit]
 
 
-class ActionCount(BaseModel):
-    action: str
-    count: int
-
-
 class PatternVisit(BaseModel):
     page: str
     route: str
@@ -70,6 +78,7 @@ class PatternVisit(BaseModel):
     first_seen_at: datetime
     last_seen_at: datetime
     transition_actions: list[ActionCount]
+    start_actions: list[ActionCount] = Field(default_factory=list)
     support: int
 
 
