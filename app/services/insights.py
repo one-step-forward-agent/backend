@@ -132,7 +132,11 @@ async def checkin(session: AsyncSession, user: User, now: datetime) -> tuple[str
     """Text and button payload for the midday check-in, or None when nothing is left for today."""
     tz = now.tzinfo
     today = now.date()
-    events = await tasks.events_between(session, user, datetime.combine(today, time.min, tz), datetime.combine(today + timedelta(days=1), time.min, tz))
+    events = await tasks.events_between(
+        session, user,
+        datetime.combine(today, time.min, tz),
+        datetime.combine(today + timedelta(days=1), time.min, tz),
+    )
     remaining = [event for event in events if event.completed_at is None and (event.all_day or event.end_at > now)]
     if not remaining:
         return None
@@ -141,23 +145,30 @@ async def checkin(session: AsyncSession, user: User, now: datetime) -> tuple[str
     available = max(0, int((end - now).total_seconds() // 60))
     load = load_minutes(remaining, now)
     overloaded = load > available or len(remaining) >= BUSY_TASK_COUNT
-    suggestions = suggest_moves(remaining, max(load - available, 1))
-    target = await target_day(session, user, ZoneInfo(str(tz)), today)
     done = sum(tasks.is_done(event, now) for event in events)
+
+    # Button «Перенести невыполненное на завтра»: payload includes every unfinished task that can move
+    tomorrow = today + timedelta(days=1)
+    movable = [event for event in remaining if not event.series_id and not tasks.is_fixed(event)][:MAX_MOVE_SUGGESTIONS]
+    target_label = day_text(tomorrow, today)
 
     tone = profile.get("toneOfVoice") if isinstance(profile, dict) else None
     if lang.is_en():
-        return checkin_en(events, remaining, done, load, available, overloaded, suggestions, target, today, end, tz, tone)
+        return checkin_en(events, remaining, done, load, available, overloaded, movable, tomorrow, target_label, today, end, tz, tone)
+    
     lines = [f"🕐 <b>{GREETINGS.get(tone, 'Как успеваете?')}</b>", ""]
     if done:
         lines.append(f"Уже сделано: {done} из {len(events)} ✅")
     count = len(remaining)
     lines.append(f"Осталось на сегодня — {count} {plural(count, 'задача', 'задачи', 'задач')}:")
-    for event in remaining[:8]:
-        when = "без времени" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
-        lines.append(f"• <code>{when}</code> {html.escape(event.title)}")
-    if count > 8:
-        lines.append(f"• …и ещё {count - 8}")
+    table = []
+    for event in remaining[:MAX_EVENING_ITEMS]:
+        when = "—" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
+        table.append(f"{when:<5}  {event.title.replace(chr(10), ' ')}")
+    if table:
+        lines.append("<pre>" + "\n".join(html.escape(row) for row in table) + "</pre>")
+    if count > MAX_EVENING_ITEMS:
+        lines.append(f"…и ещё {count - MAX_EVENING_ITEMS}")
     lines.append("")
     hours, minutes = divmod(load, 60)
     load_text = f"{hours} ч {minutes} мин" if hours else f"{minutes} мин"
@@ -165,26 +176,25 @@ async def checkin(session: AsyncSession, user: User, now: datetime) -> tuple[str
         lines.append(f"⚠️ По оценке это примерно {load_text}, а до конца дня ({end:%H:%M}) остаётся меньше. Похоже, всё не успеть.")
     else:
         lines.append(f"По оценке это примерно {load_text} — до {end:%H:%M} должно хватить времени.")
-    if suggestions:
-        names = ", ".join(f"«{html.escape(event.title)}»" for event in suggestions)
-        lines.append(f"Если не успеваете, могу перенести {names} на {day_text(target, today)} — там свободнее.")
-    lines.append("Успеваете?")
-    payload = {"event_ids": [event.id for event in suggestions], "target": target.isoformat(), "target_label": day_text(target, today)}
+    payload = {"event_ids": [event.id for event in movable], "target": tomorrow.isoformat(), "target_label": target_label}
     return "\n".join(lines), payload
 
 
-def checkin_en(events, remaining, done, load, available, overloaded, suggestions, target, today, end, tz, tone) -> tuple[str, dict]:
+def checkin_en(events, remaining, done, load, available, overloaded, movable, tomorrow, target_label, today, end, tz, tone) -> tuple[str, dict]:
     """The midday check-in on the English site."""
     lines = [f"🕐 <b>{GREETINGS_EN.get(tone, 'Are you keeping up?')}</b>", ""]
     if done:
         lines.append(f"Done so far: {done} of {len(events)} ✅")
     count = len(remaining)
     lines.append(f"Left for today — {count} {'task' if count == 1 else 'tasks'}:")
-    for event in remaining[:8]:
-        when = "no time" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
-        lines.append(f"• <code>{when}</code> {html.escape(event.title)}")
-    if count > 8:
-        lines.append(f"• …and {count - 8} more")
+    table = []
+    for event in remaining[:MAX_EVENING_ITEMS]:
+        when = "—" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
+        table.append(f"{when:<5}  {event.title.replace(chr(10), ' ')}")
+    if table:
+        lines.append("<pre>" + "\n".join(html.escape(row) for row in table) + "</pre>")
+    if count > MAX_EVENING_ITEMS:
+        lines.append(f"…and {count - MAX_EVENING_ITEMS} more")
     lines.append("")
     hours, minutes = divmod(load, 60)
     load_text = f"{hours} h {minutes} min" if hours else f"{minutes} min"
@@ -192,11 +202,7 @@ def checkin_en(events, remaining, done, load, available, overloaded, suggestions
         lines.append(f"⚠️ That's roughly {load_text}, and there's less left until the end of the day ({end:%H:%M}). It looks like it won't all fit.")
     else:
         lines.append(f"That's roughly {load_text} — there should be enough time until {end:%H:%M}.")
-    if suggestions:
-        names = ", ".join(f"“{html.escape(event.title)}”" for event in suggestions)
-        lines.append(f"If you can't make it, I can move {names} to {day_text(target, today)} — it's freer.")
-    lines.append("Are you keeping up?")
-    payload = {"event_ids": [event.id for event in suggestions], "target": target.isoformat(), "target_label": day_text(target, today)}
+    payload = {"event_ids": [event.id for event in movable], "target": tomorrow.isoformat(), "target_label": target_label}
     return "\n".join(lines), payload
 
 
@@ -692,15 +698,14 @@ async def evening(session: AsyncSession, user: User, now: datetime) -> tuple[str
         return None
     profile = user.profile or {}
     tone = profile.get("toneOfVoice") if isinstance(profile, dict) else None
-    # The progress counts what the stats count; «all done» needs the user's own tasks ticked, not meetings that just passed
     progress_events = await tasks.counted(session, user, todays)
     done = sum(tasks.is_done(event, now) for event in progress_events)
     all_done = bool(progress_events) and done == len(progress_events) and any(not tasks.is_external(event) for event in progress_events)
     streak, _ = await tasks.streaks(session, user, now)
-    # Today's points and how far the next level and badge are, unless the user turned the awards off
     awards = rewards.evening_line(await rewards.progress(session, user, now), lang.is_en()) if user.rewards_enabled else None
     if lang.is_en():
         return evening_en(todays, progress_events, upcoming, unfinished, done, all_done, streak, tomorrow, tz, tone, awards)
+
     lines = [f"🌙 <b>{EVENING_GREETINGS.get(tone, 'Итоги дня')}</b>", ""]
     if todays:
         progress = f"✅ Выполнено {done} из {len(progress_events)}" if progress_events else "✅ Задачи в прогресс не идут"
@@ -714,18 +719,20 @@ async def evening(session: AsyncSession, user: User, now: datetime) -> tuple[str
     if awards:
         lines += ["", awards]
     if unfinished:
-        # With no tasks today they are all from the past days: said so, not "не успели" right after "задач не было"
         lines += ["", f"⏳ <b>{'Не успели' if todays else 'Остались с прошлых дней'}</b> — {len(unfinished)}:"]
-        for event in unfinished[:MAX_EVENING_ITEMS]:
-            lines.append(f"• {html.escape(event.title)}")
+        table = [f"—    {event.title.replace(chr(10), ' ')}" for event in unfinished[:MAX_EVENING_ITEMS]]
+        if table:
+            lines.append("<pre>" + "\n".join(html.escape(row) for row in table) + "</pre>")
         if len(unfinished) > MAX_EVENING_ITEMS:
-            lines.append(f"• …и ещё {len(unfinished) - MAX_EVENING_ITEMS}")
-        lines.append("Перенести их на завтра?")
+            lines.append(f"…и ещё {len(unfinished) - MAX_EVENING_ITEMS}")
     lines += ["", f"📅 <b>План на завтра</b> · {WEEKDAYS_SHORT[tomorrow.weekday()]}, {tomorrow.day} {MONTHS[tomorrow.month - 1]}"]
     if upcoming:
+        table = []
         for event in upcoming[:MAX_EVENING_ITEMS]:
-            when = "без времени" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
-            lines.append(f"<code>{when}</code>  {html.escape(event.title)}")
+            when = "—" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
+            table.append(f"{when:<5}  {event.title.replace(chr(10), ' ')}")
+        if table:
+            lines.append("<pre>" + "\n".join(html.escape(row) for row in table) + "</pre>")
         if len(upcoming) > MAX_EVENING_ITEMS:
             lines.append(f"…и ещё {len(upcoming) - MAX_EVENING_ITEMS}")
     else:
@@ -752,16 +759,19 @@ def evening_en(todays, progress_events, upcoming, unfinished, done, all_done, st
         lines += ["", awards]
     if unfinished:
         lines += ["", f"⏳ <b>{'Not done' if todays else 'Left from the past days'}</b> — {len(unfinished)}:"]
-        for event in unfinished[:MAX_EVENING_ITEMS]:
-            lines.append(f"• {html.escape(event.title)}")
+        table = [f"—    {event.title.replace(chr(10), ' ')}" for event in unfinished[:MAX_EVENING_ITEMS]]
+        if table:
+            lines.append("<pre>" + "\n".join(html.escape(row) for row in table) + "</pre>")
         if len(unfinished) > MAX_EVENING_ITEMS:
-            lines.append(f"• …and {len(unfinished) - MAX_EVENING_ITEMS} more")
-        lines.append("Move them to tomorrow?")
+            lines.append(f"…and {len(unfinished) - MAX_EVENING_ITEMS} more")
     lines += ["", f"📅 <b>Tomorrow's plan</b> · {WEEKDAYS_SHORT_EN[tomorrow.weekday()]}, {day_month(tomorrow)}"]
     if upcoming:
+        table = []
         for event in upcoming[:MAX_EVENING_ITEMS]:
-            when = "no time" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
-            lines.append(f"<code>{when}</code>  {html.escape(event.title)}")
+            when = "—" if event.all_day else f"{event.start_at.astimezone(tz):%H:%M}"
+            table.append(f"{when:<5}  {event.title.replace(chr(10), ' ')}")
+        if table:
+            lines.append("<pre>" + "\n".join(html.escape(row) for row in table) + "</pre>")
         if len(upcoming) > MAX_EVENING_ITEMS:
             lines.append(f"…and {len(upcoming) - MAX_EVENING_ITEMS} more")
     else:

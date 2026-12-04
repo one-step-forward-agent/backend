@@ -551,19 +551,30 @@ async def streaks(session: AsyncSession, user: User, now: datetime) -> tuple[int
 
 
 async def move_events(session: AsyncSession, user: User, event_ids: list[int], target: date) -> int:
-    """Move tasks to another day, keeping their time of day and duration."""
+    """Move tasks to another day, keeping their time of day and duration.
+    Skips tasks that are already done, cancelled, part of a series, fixed, or whose deadline would be broken."""
     tz = local_tz(user)
     events = list(await session.scalars(select(Event).where(Event.user_id == user.id, Event.id.in_(event_ids))))
+    moved = []
     for event in events:
-        local_start = event.start_at.astimezone(tz)
+        if event.completed_at is not None or event.status == "cancelled":
+            continue
+        if event.series_id or is_fixed(event):
+            continue
         duration = event.end_at - event.start_at
-        event.start_at = datetime.combine(target, local_start.time(), tz)
-        event.end_at = event.start_at + duration
+        new_end = datetime.combine(target, event.start_at.astimezone(tz).time(), tz) + duration
+        if event.deadline_at and new_end > event.deadline_at:
+            continue
+        event.start_at = datetime.combine(target, event.start_at.astimezone(tz).time(), tz)
+        event.end_at = new_end
         await sync_assignment_schedule(session, user, event)
         event.sync_status = "pending" if event.external_id else event.sync_status
+        moved.append(event)
+    if not moved:
+        return 0
     await session.commit()
-    await push_changes(session, user.id, events)
-    return len(events)
+    await push_changes(session, user.id, moved)
+    return len(moved)
 
 
 async def sync_assignment_schedule(session: AsyncSession, user: User, event: Event) -> None:

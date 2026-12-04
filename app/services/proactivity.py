@@ -8,7 +8,7 @@ import html
 import logging
 import re
 from collections import defaultdict
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone, date
 from statistics import median
 
 from sqlalchemy import func, or_, select
@@ -133,7 +133,7 @@ def planning_question(en: bool) -> str:
     return (
         "What would you like to get done tomorrow and the day after? Send me everything on your mind or tell me one goal. "
         "I’ll put together a plan." if en else
-        "Что хочешь успеть завтра и послезавтра? Напиши всё, что крутится в голове, или назови одну цель. "
+        "Что тебе надо успеть до завтра? Напиши всё, что крутится в голове, или назови одну цель. "
         "Я разложу это по шагам и предложу план."
     )
 
@@ -145,8 +145,29 @@ def planning_declined(text: str) -> bool:
 async def dialogue_reply(session: AsyncSession, user: User, text: str, *, onboarding_planning: bool = False) -> dict | None:
     """Continue short replies to campaign prompts and start a plan from an explicit reply."""
     from app.services import chat, goal_planning
-
     en = user.language == "en"
+
+    profile = dict(user.profile or {})
+    if profile.get("marketing_awaiting_details") and not (
+        chat.command(text)
+        or guided_assistant.UNRELATED_START.match(text)
+        or chat.is_delete_request(text)
+        or chat.is_complete_request(text)
+        or chat.is_change_request(text)
+    ):
+        profile.pop("marketing_awaiting_details", None)
+        user.profile = profile
+        await session.flush()
+        return {
+            "kind": "answer",
+            "text": (
+                "Send me everything on your mind or tell me one goal. I’ll break it into steps and offer a plan."
+                if en else
+                "Выгрузи всё, что крутится в голове, или назови одну цель. Я разложу это по шагам и предложу план."
+            ),
+            "onboarding_planning": True,
+        }
+
     planning = PLANNING_REPLY.fullmatch(text)
     state = await goal_planning.pending(session, user)
     if not state and (trip_reply := await goal_planning.travel_followup(session, user, text)):
@@ -323,10 +344,16 @@ async def sync(session: AsyncSession, user: User) -> None:
         await session.commit()
         return
     await queue_inactive_marketing(session, user, now)
+    await sync_marketing_followups(session, user, now)
     deliveries = list(await session.scalars(select(ProactivityDelivery).where(ProactivityDelivery.user_id == user.id)))
     seen = {d.key for d in deliveries}
     today = now.astimezone(tasks.local_tz(user)).date()
-    today_count = sum(d.message_id is not None and d.created_at.astimezone(tasks.local_tz(user)).date() == today for d in deliveries)
+    today_count = sum(
+        d.message_id is not None
+        and d.created_at.astimezone(tasks.local_tz(user)).date() == today
+        and not d.key.startswith("marketing-")
+        for d in deliveries
+    )
     if today_count >= 3:
         await session.commit()
         return
@@ -352,6 +379,169 @@ async def sync(session: AsyncSession, user: User) -> None:
             }, now)
     await session.commit()
 
+TEAM_WORDS = re.compile(r"команд|team|проект|project|коллег|colleague", re.I)
+FRIEND_WORDS = re.compile(r"друз|friend|приятел", re.I)
+FOLLOWUP_SILENCE = timedelta(minutes=1)
+
+
+async def _ready_for_next(session: AsyncSession, user: User, previous_key: str, now: datetime) -> datetime | None:
+    """Previous question delivered → user answered it → and has been silent for a minute.
+    Returns the moment the previous question was delivered, or None."""
+    previous = await session.scalar(
+        select(ProactivityDelivery.created_at).where(
+            ProactivityDelivery.user_id == user.id,
+            ProactivityDelivery.key.like(previous_key + "%"),
+        ).order_by(ProactivityDelivery.created_at.desc()).limit(1)
+    )
+    if previous is None:
+        return None
+    last_user = await session.scalar(
+        select(func.max(ConversationMessage.created_at)).where(
+            ConversationMessage.user_id == user.id,
+            ConversationMessage.role == "user",
+        )
+    )
+    if last_user is None or last_user <= previous or now - last_user < FOLLOWUP_SILENCE:
+        return None
+    return previous
+
+
+async def _user_mentioned_since(session: AsyncSession, user: User, since: datetime, pattern: re.Pattern) -> bool:
+    rows = await session.scalars(select(ConversationMessage.content).where(
+        ConversationMessage.user_id == user.id,
+        ConversationMessage.role == "user",
+        ConversationMessage.created_at > since,
+    ))
+    return bool(pattern.search(" ".join(r or "" for r in rows)))
+
+
+async def _send_to_both(session: AsyncSession, user: User, key: str, text: str, now: datetime) -> None:
+    """Deliver a proactive question to the app chat and (if linked) Telegram, once."""
+    from app.services import chat
+    message = await chat.remember(session, user.id, "assistant", text, {"kind": "answer", "text": text})
+    await session.flush()
+    session.add(ProactivityDelivery(user_id=user.id, key=key, message_id=message.id, created_at=now))
+    if user.telegram_chat_id:
+        session.add(Notification(
+            user_id=user.id, kind="marketing",
+            dedupe_key=f"proactivity-followup:{user.id}:{key}",
+            text=text, scheduled_for=now, expires_at=now + timedelta(days=2),
+            status=NotificationStatus.PENDING,
+            payload={"source": "inactive_proactivity", "context_version": MARKETING_CONTEXT_VERSION},
+        ))
+
+async def sync_marketing_followups(session: AsyncSession, user: User, now: datetime) -> None:
+    sent = set(await session.scalars(
+        select(ProactivityDelivery.key).where(ProactivityDelivery.user_id == user.id)
+    ))
+    en = user.language == "en"
+    plans_key = next((k for k in sent if k.startswith("marketing-plans-nudge")), None)
+
+    if not any(k.startswith("marketing-plans-nudge") for k in sent):
+        first = await session.scalar(
+            select(Notification).where(
+                Notification.user_id == user.id,
+                Notification.dedupe_key.like(f"inactive-marketing:{user.id}:%"),
+            ).order_by(Notification.scheduled_for.desc()).limit(1)
+        )
+        plans_today = (first.payload or {}).get("plans_today") if first else None
+        planned_day = (first.payload or {}).get("planned_day") if first else None
+        if plans_today and plans_today > 3:
+            anchor = "marketing-team-question" if "marketing-team-question" in sent else "marketing-first-question"
+            since = await _ready_for_next(session, user, anchor, now)
+            if since is not None:
+                if planned_day:
+                    try:
+                        label = date.fromisoformat(planned_day).strftime("%d.%m")
+                    except ValueError:
+                        label = planned_day
+                else:
+                    label = "…"
+                text = (
+                    f"На {label} у тебя запланировано {plans_today} дел. Хочешь, помогу с ними?" if not en else
+                    f"You scheduled {plans_today} events on {label}. Want help organizing them?"
+                )
+                await _send_to_both(session, user, f"marketing-plans-nudge:{now.date().isoformat()}", text, now)
+                await session.commit()
+                return
+
+    # 1) Team question — only if the user has a team and has not mentioned teams since the first question
+    if "marketing-team-question" not in sent and "marketing-team-skipped" not in sent:
+        team_anchor = plans_key or "marketing-first-question"
+        since = await _ready_for_next(session, user, team_anchor, now)
+        if since is None:
+            return
+        if await _user_mentioned_since(session, user, since, TEAM_WORDS):
+            return
+        week_start = now - timedelta(days=7)
+        total = func.count(TeamTask.id)
+        done = total.filter(TeamTask.completed_at.is_not(None))
+        row = (await session.execute(
+            select(Team.name, total, done)
+            .join(TeamTask, TeamTask.team_id == Team.id)
+            .join(TeamMember, TeamMember.team_id == Team.id)
+            .where(Team.created_by == user.id, TeamMember.user_id == user.id,
+                   TeamTask.created_at >= week_start)
+            .group_by(Team.id, Team.name).order_by(total.desc(), Team.id).limit(1)
+        )).first()
+        if not row:
+            # No team: mark the step as done and skip it in later passes
+            session.add(ProactivityDelivery(user_id=user.id, key="marketing-team-skipped", created_at=now))
+            await session.commit()
+            return
+        name, team_total, team_done_count = row
+        percent = round(team_done_count * 100 / team_total)
+        text = (
+            f"Команда «{html.escape(name)}» закрыла за неделю {team_done_count} из {team_total} задач "
+            f"({percent}%). Хочешь посмотреть, что осталось открытым?" if not en else
+            f"Your team “{html.escape(name)}” completed {team_done_count} of {team_total} tasks this week "
+            f"({percent}%). Want to review what is still open?"
+        )
+        await _send_to_both(session, user, "marketing-team-question", text, now)
+        await session.commit()
+        return
+
+    # 2) Pending question — anchor is whichever real question was delivered last
+    if "marketing-team-question" in sent:
+        anchor = "marketing-team-question"
+    elif plans_key:
+        anchor = plans_key
+    else:
+        anchor = "marketing-first-question"
+    since = await _ready_for_next(session, user, anchor, now)
+    if since is None:
+        return
+    # Ask only when NEITHER teams NOR friends were mentioned in that window
+    if (await _user_mentioned_since(session, user, since, TEAM_WORDS)
+            and await _user_mentioned_since(session, user, since, FRIEND_WORDS)):
+        return
+    team_copy = select(TeamTask.id).where(TeamTask.event_id == Event.id).exists()
+    friend_copy = select(FriendTask.id).where(
+        or_(FriendTask.sender_event_id == Event.id, FriendTask.performer_event_id == Event.id)
+    ).exists()
+    own_open = int(await session.scalar(select(func.count()).select_from(Event).where(
+        Event.user_id == user.id, Event.completed_at.is_(None), Event.status != "cancelled",
+        ~team_copy, ~friend_copy)) or 0)
+    team_open = int(await session.scalar(select(func.count()).select_from(TeamTask).join(
+        TeamMember, TeamMember.id == TeamTask.assignee_id).where(
+        TeamMember.user_id == user.id,
+        TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]),
+        TeamTask.confirm.is_distinct_from("rejected"))) or 0)
+    friend_open = int(await session.scalar(select(func.count()).select_from(FriendTask).where(
+        or_(FriendTask.sender_id == user.id, FriendTask.performer_id == user.id),
+        FriendTask.status.in_([FriendTaskStatus.PENDING, FriendTaskStatus.ACCEPTED]),
+        FriendTask.is_reminder.is_(False))) or 0)
+    total = own_open + team_open + friend_open
+    if not total:
+        return
+    text = (
+        f"У тебя {total} незавершённых задач, в том числе командных — {team_open}, "
+        f"связанных с друзьями — {friend_open}. Помочь их закрыть?" if not en else
+        f"You have {total} unfinished tasks, including {team_open} team and {friend_open} shared with friends. "
+        f"Want help closing them?"
+    )
+    await _send_to_both(session, user, "marketing-pending-question", text, now)
+    await session.commit()
 
 async def queue_inactive_marketing(session: AsyncSession, user: User, now: datetime) -> None:
     """Queue one personalized Telegram nudge per inactive local day."""
@@ -399,67 +589,47 @@ async def queue_inactive_marketing(session: AsyncSession, user: User, now: datet
     ask_for_plan = await session.scalar(select(uses_calendar & ~or_(calendar_task, team_task, pending_friend_task)))
     if ask_for_plan:
         offers.append(
-            "Tomorrow is open. What would you like to get done over the next two days? Send me everything on your mind or tell me one goal. "
-            "I’ll turn it into a plan. Reply here or start a message with “Plan: …”." if en else
-            "Завтра пока свободно. Что хочешь успеть за ближайшие два дня? Выгрузи всё, что крутится в голове, или назови одну цель. "
-            "Я разложу это по шагам и предложу план. Ответь на это сообщение или начни новое с «План: …»."
+            "Would you like to get done all tasks the two days?"
+             if en else
+            "Хочешь успеть все задачи за два дня?"
         )
 
     plans_today = int(await session.scalar(select(func.count()).select_from(Event).where(
         Event.user_id == user.id, Event.start_at >= day_start, Event.start_at < day_end,
         Event.status != "cancelled")) or 0)
-    if plans_today > 3:
-        offers.append((f"You scheduled {plans_today} events on {planned_day:%b %-d}. Want help organizing them?" if en else
-                       f"На {planned_day:%-d.%m} у тебя запланировано {plans_today} дел. Хочешь, помогу всё упорядочить?"))
-
-    team_calendar_copy = select(TeamTask.id).where(TeamTask.event_id == Event.id).exists()
-    friend_calendar_copy = select(FriendTask.id).where(or_(FriendTask.sender_event_id == Event.id,
-                                                          FriendTask.performer_event_id == Event.id)).exists()
-    own_open = int(await session.scalar(select(func.count()).select_from(Event).where(
-        Event.user_id == user.id, Event.completed_at.is_(None), Event.status != "cancelled",
-        ~team_calendar_copy, ~friend_calendar_copy)) or 0)
-    team_open = int(await session.scalar(select(func.count()).select_from(TeamTask).join(
-        TeamMember, TeamMember.id == TeamTask.assignee_id).where(
-        TeamMember.user_id == user.id, TeamTask.status.in_([TeamTaskStatus.TODO, TeamTaskStatus.IN_PROGRESS]),
-        TeamTask.confirm.is_distinct_from("rejected"))) or 0)
-    friend_open = int(await session.scalar(select(func.count()).select_from(FriendTask).where(
-        or_(FriendTask.sender_id == user.id, FriendTask.performer_id == user.id),
-        FriendTask.status.in_([FriendTaskStatus.PENDING, FriendTaskStatus.ACCEPTED]),
-        FriendTask.is_reminder.is_(False))) or 0)
-    pending_total = own_open + team_open + friend_open
-    if pending_total:
-        offers.append((f"You have {pending_total} unfinished tasks, including {team_open} team and {friend_open} shared with friends. Want help closing them?" if en else
-                       f"У тебя {pending_total} незавершённых задач, в том числе командных — {team_open}, связанных с друзьями — {friend_open}. Помочь их закрыть?"))
-
-    week_start = now - timedelta(days=7)
-    total = func.count(TeamTask.id)
-    done = total.filter(TeamTask.completed_at.is_not(None))
-    active_teams = await session.execute(
-        select(Team.name, total, done)
-        .join(TeamTask, TeamTask.team_id == Team.id)
-        .join(TeamMember, TeamMember.team_id == Team.id)
-        .where(Team.created_by == user.id, TeamMember.user_id == user.id, TeamTask.created_at >= week_start)
-        .group_by(Team.id, Team.name).order_by(total.desc(), Team.id).limit(3)
-    )
-    for name, team_total, team_done in active_teams:
-        completion = round(team_done * 100 / team_total)
-        team_name = html.escape(name)
-        summary = (f"Your team “{team_name}” completed {team_done} of {team_total} tasks this week ({completion}%)." if en else
-                   f"Команда «{team_name}» закрыла за неделю {team_done} из {team_total} задач ({completion}%).")
-        if team_done < team_total:
-            summary += " Want to review what is still open?" if en else " Хочешь посмотреть, что осталось открытым?"
-        offers.append(summary)
-
     if not offers:
         return
+    
     prefix = "💡 A little help from Deyla" if en else "💡 Дейла может помочь"
     site = '<a href="https://deyla.tech">Open Deyla</a>' if en else '<a href="https://deyla.tech">Открыть Дейлу</a>'
     text = "\n\n".join((prefix, *offers, site))
     session.add(Notification(
         user_id=user.id, kind="marketing", dedupe_key=dedupe_key, text=text,
         scheduled_for=now, expires_at=tomorrow_start if ask_for_plan else now + timedelta(days=2),
-        status=NotificationStatus.PENDING, payload={"source": "inactive_proactivity", "context_version": MARKETING_CONTEXT_VERSION},
+        status=NotificationStatus.PENDING,
+        payload={
+            "source": "inactive_proactivity",
+            "context_version": MARKETING_CONTEXT_VERSION,
+            "plans_today": plans_today,
+            "planned_day": planned_day.isoformat() if isinstance(planned_day, date) else planned_day,
+        },
     ))
+    if ask_for_plan:
+        from app.services import chat
+        question_text = (
+            "What would you like to get done over the next two days?" if en else
+            "Что хочешь успеть за ближайшие два дня?"
+        )
+        reply = {"kind": "answer", "text": question_text}
+        message = await chat.remember(session, user.id, "assistant", question_text, reply)
+        await session.flush()
+        session.add(ProactivityDelivery(
+            user_id=user.id,
+            key=f"marketing-first-question:{local_now.date().isoformat()}",
+            message_id=message.id,
+            created_at=now,
+        ))
+        user.profile = {**(user.profile or {}), "marketing_awaiting_details": True}
     await session.flush()
 
 
