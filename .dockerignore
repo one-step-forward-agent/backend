@@ -10,3 +10,10 @@ __pycache__
 .ruff_cache
 storage
 *.log
+
+# Incremental hosting uploads can retain this removed, unapplied branch.
+# Production is on 0067_start_visit_actions; these are not its ancestors.
+alembic/versions/0062_api_clients.py
+alembic/versions/0063_email_newsletters.py
+alembic/versions/0064_newsletter_html.py
+alembic/versions/0065_newsletter_audience.py
