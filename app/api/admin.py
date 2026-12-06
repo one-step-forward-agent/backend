@@ -39,6 +39,7 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 HIDDEN_TABLES = {
     "admin_notes", "shared_storage_entries", "shared_storage_favorites",
     "product_journeys", "product_journey_visits",
+    "email_campaigns", "email_deliveries",
 }
 HIDDEN_COLUMNS = {
     "users": {"password_hash", "telegram_link_code", "email_hash"},

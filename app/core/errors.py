@@ -32,6 +32,15 @@ KNOWN_WORDS = {
 }
 # The same on the English site (see app.core.lang): the site sends its language with every request
 ENGLISH = {
+    'Отправка писем не настроена.': 'Email delivery is not configured (SMTP)',
+    'Укажите действующий email.': 'A deliverable email address is required',
+    'Подождите минуту перед следующим тестовым письмом.': 'Please wait before sending another test',
+    'Доставка не подтверждена. Проверьте тестовую почту перед повтором.': 'SMTP delivery could not be confirmed; check the test mailbox before retrying',
+    'Подождите минуту перед следующей проверкой получателей.': 'Please wait before creating another preview',
+    'Рассылка не найдена.': 'Campaign not found',
+    'Предпросмотр устарел. Проверьте получателей ещё раз.': 'Preview expired; review the audience again',
+    'По этим условиям получателей нет.': 'No recipients match this audience',
+    "Уточните фильтры: не более 50 000 получателей.": "Narrow the audience to at most 50,000 users.",
     SERVER_ERROR: "Server error. Please try again later.",
     DATABASE_ERROR: "The database is temporarily unavailable. Please try again later.",
     CONNECT_ERROR: "Couldn't connect the service. Please try again.",

@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin, blog, completion, desktop, friends, integrations, internal, journeys, metrics, reassignments, reminders, shared_storage, teams
+from app.api import admin, admin_email, blog, completion, desktop, friends, integrations, internal, journeys, metrics, reassignments, reminders, shared_storage, teams
 from app.api.auth import google_router, yandex_router, apple_router, notion_router, jira_router, obsidian_router,  session_router
 from app.api.routes import router
 from app.api import proactivity as proactivity_api
@@ -17,7 +17,7 @@ from app.core.make_admin import grant_listed
 from app.models import models  # noqa: F401
 from app.services.events import google_catch_up_loop
 from app.services import product_metrics, usage
-from app.services import proactivity
+from app.services import proactivity, email_campaigns
 
 settings.validate()
 
@@ -37,7 +37,10 @@ async def lifespan(_: FastAPI):
     await grant_listed(settings.admin_emails)
     catch_up = asyncio.create_task(google_catch_up_loop()) if settings.google_client_id else None
     proactive = asyncio.create_task(proactivity.run_loop())
+    email_worker = asyncio.create_task(email_campaigns.run_loop())
     yield
+    email_worker.cancel()
+    await asyncio.gather(email_worker, return_exceptions=True)
     proactive.cancel()
     await asyncio.gather(proactive, return_exceptions=True)
     if catch_up:
@@ -138,6 +141,7 @@ app.include_router(completion.router)
 app.include_router(reassignments.router)
 app.include_router(internal.router)
 app.include_router(admin.router)
+app.include_router(admin_email.router)
 app.include_router(journeys.router)
 app.include_router(metrics.router)
 app.include_router(blog.router)

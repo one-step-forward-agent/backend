@@ -201,3 +201,18 @@ Blog migration `0059_blog_landing` adds a non-null JSONB `blog_posts.landing` co
 alembic revision -m "description"   # create a new migration in alembic/versions
 alembic upgrade head                # apply all migrations
 ```
+
+
+## Admin email distribution
+
+Open **Dashboard → Analytics → Email distribution** as an administrator. Compose a subject and HTML body, optionally send one test to a specified address, then review and confirm the audience. The HTML preview blocks scripts and external resources. Messages include a plain-text alternative and are addressed individually.
+
+ID and registration-date bounds are inclusive; registration dates use the selected timezone. Filters combine with AND; empty filters select all enabled accounts with usable email addresses. Inactivity means at least N elapsed days since the last recorded explicit product action, user-authored personal/team message, or sign-in/session refresh, falling back to registration. This uses retained records, not a complete historical last-seen log. Disabled accounts and synthetic Telegram addresses are excluded. Review shows the exact recipient count and the first 50 contacts; audiences above 50,000 users must be narrowed.
+
+The admin-only API is under `/api/admin/email-campaigns`: GET returns SMTP readiness and the latest 20 queued campaigns; POST `/test` accepts `email`, `subject`, `html`; POST `/preview` accepts `subject`, `html`, `audience` (optional `id_from`, `id_to`, `registered_from`, `registered_to`, `inactive_days`, plus `timezone`). POST `/{id}/send` queues the saved preview. Only its author can confirm it, within one hour. Repeating confirmation is idempotent.
+
+Apply migration `0068_email_campaigns` before starting the updated backend (the Docker entrypoint applies it automatically). It adds two tables and leaves existing user records unchanged; downgrading discards campaign and delivery records. Subject, HTML and recipient email snapshots use field encryption and are included in key rotation. Queue tables are excluded from generic dashboard exports.
+
+Configure existing `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` (defaults to SMTP_USER). Campaigns work independently of signup email verification. The application lifespan runs the persistent email worker, pacing each worker to one recipient per second. Database claims prevent multiple workers from sending the same queue entry. Pending recipients survive restarts. Changed addresses, disabled accounts and deleted users are skipped. SMTP acceptance is shown as sent, not proof of inbox delivery; explicit SMTP rejections are failed. Timeouts and interrupted claims become uncertain and are never automatically retried, because SMTP does not provide exactly-once delivery.
+
+Local verification uses disposable PostgreSQL and mocked SMTP: `python -m pytest tests/test_email_campaigns.py -q`. No bot API changes are required.

@@ -1,4 +1,4 @@
-"""Mail from the service's own mailbox (SMTP_* settings): the codes that confirm an email at sign-up."""
+"""Mail from the service mailbox (SMTP_*): sign-up codes and admin email campaigns."""
 
 import asyncio
 import smtplib

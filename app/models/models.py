@@ -884,3 +884,33 @@ class SharedStorageFavorite(Base):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     entry_id: Mapped[int] = mapped_column(ForeignKey("shared_storage_entries.id", ondelete="CASCADE"), primary_key=True, index=True)
+
+
+class EmailCampaign(Base):
+    """An immutable message and the audience reviewed by its author."""
+    __tablename__ = "email_campaigns"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    subject: Mapped[str] = mapped_column(EncryptedText("email_campaigns.subject"))
+    html: Mapped[str] = mapped_column(EncryptedText("email_campaigns.html"))
+    audience: Mapped[dict] = mapped_column(JSONB)
+    recipient_count: Mapped[int] = mapped_column(Integer)
+
+
+class EmailDelivery(Base):
+    __tablename__ = "email_deliveries"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "user_id", name="uq_email_campaign_user"),
+        CheckConstraint("status IN ('draft','pending','sending','sent','failed','unknown','skipped')", name="ck_email_delivery_status"),
+        Index("ix_email_delivery_queue", "status", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("email_campaigns.id", ondelete="CASCADE"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(EncryptedText("email_deliveries.email"))
+    status: Mapped[str] = mapped_column(String(16), server_default="draft")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

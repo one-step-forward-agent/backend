@@ -70,8 +70,13 @@ ENCRYPTED_COLUMNS = (
     ("team_messages", "content", "text"),
     ("team_messages", "reply", "json"),
 )
-# Extend the rotation registry separately for new columns on tables that already existed at 0047.
-ROTATION_COLUMNS = ENCRYPTED_COLUMNS + (("assistant_drafts", "travel_options", "json"),)
+# Keep columns introduced after historical migration 0047 in the rotation registry only.
+ROTATION_COLUMNS = ENCRYPTED_COLUMNS + (
+    ("assistant_drafts", "travel_options", "json"),
+    ("email_campaigns", "subject", "text"),
+    ("email_campaigns", "html", "text"),
+    ("email_deliveries", "email", "text"),
+)
 UNREADABLE = "[не удалось расшифровать]"
 
 
